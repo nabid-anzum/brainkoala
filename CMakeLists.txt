@@ -250,3 +250,33 @@ if(BUILD_TESTING)
         )
     endforeach()
 endif()
+
+target_sources(brainkoala_core PRIVATE
+    src/core/model_loader.cpp
+)
+
+if(BUILD_TESTING)
+    add_executable(
+        brainkoala_model_loader_tests
+        tests/model_loader_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_model_loader_tests PRIVATE
+        brainkoala_core
+    )
+
+    target_include_directories(
+        brainkoala_model_loader_tests SYSTEM PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann"
+    )
+
+    bk_strict_warnings(brainkoala_model_loader_tests)
+
+    foreach(case config guards inventory load partition budget)
+        add_test(
+            NAME loader.${case}
+            COMMAND brainkoala_model_loader_tests ${case}
+        )
+    endforeach()
+endif()

@@ -142,3 +142,16 @@ weight decoding.
 See [weight loading](docs/weight-loading.md).
 
 Complete pretrained-model execution remains pending.
+
+## Pretrained model partitions
+
+The core includes bounded Llama-compatible model
+configuration parsing, complete tensor inventory
+validation and selective pretrained partition loading.
+
+See [pretrained model loader](docs/pretrained-model-loader.md).
+
+The real-model integration test compares complete,
+incremental and partitioned token-ID inference.
+Independent reference validation and natural
+language generation remain subsequent milestones.
