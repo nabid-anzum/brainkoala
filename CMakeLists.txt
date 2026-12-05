@@ -414,3 +414,90 @@ if(BUILD_TESTING)
         )
     endforeach()
 endif()
+
+# Optional authenticated transport foundation.
+# Default builds do not depend on OpenSSL.
+
+option(
+    BRAINKOALA_ENABLE_TLS
+    "Build authenticated TLS transport"
+    OFF
+)
+
+if(BRAINKOALA_ENABLE_TLS)
+
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR
+            "Initial TLS socket backend requires Linux"
+        )
+    endif()
+
+    find_package(
+        OpenSSL 3.5.10 EXACT MODULE REQUIRED
+        COMPONENTS SSL Crypto
+    )
+
+    find_package(Threads REQUIRED)
+
+    add_library(brainkoala_transport STATIC
+        src/transport/tls.cpp
+    )
+
+    target_include_directories(
+        brainkoala_transport PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
+    target_link_libraries(
+        brainkoala_transport
+        PUBLIC brainkoala_protocol
+        PRIVATE
+            OpenSSL::SSL
+            OpenSSL::Crypto
+            Threads::Threads
+    )
+
+    bk_strict_warnings(brainkoala_transport)
+
+    if(BUILD_TESTING)
+
+        set(
+            BRAINKOALA_OPENSSL_PROGRAM ""
+            CACHE FILEPATH
+            "Verified OpenSSL CLI for TLS test fixtures"
+        )
+
+        if(NOT EXISTS "${BRAINKOALA_OPENSSL_PROGRAM}")
+            message(FATAL_ERROR
+                "Explicit verified OpenSSL CLI required"
+            )
+        endif()
+
+        add_executable(
+            brainkoala_transport_tests
+            tests/transport_tests.cpp
+        )
+
+        target_link_libraries(
+            brainkoala_transport_tests
+            PRIVATE brainkoala_transport Threads::Threads
+        )
+
+        bk_strict_warnings(
+            brainkoala_transport_tests
+        )
+
+        add_test(
+            NAME transport.tcp
+            COMMAND bash
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_tls_tests.sh
+                $<TARGET_FILE:brainkoala_transport_tests>
+                "${BRAINKOALA_OPENSSL_PROGRAM}"
+        )
+
+        set_tests_properties(
+            transport.tcp PROPERTIES TIMEOUT 90
+        )
+
+    endif()
+endif()

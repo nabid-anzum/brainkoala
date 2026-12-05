@@ -1,0 +1,12 @@
+{
+  "dependency": "OpenSSL",
+  "integration": "External verified OpenSSL static build. Source and binaries are not vendored.",
+  "license": "Apache-2.0",
+  "license_sha256": "7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a",
+  "signature_verified": true,
+  "signing_key_fingerprint": "B146647E45A7B33947AB226B2A2C87D161692D40",
+  "signing_subkey_fingerprint": "C46ED3F2CBEFDA1FDAADA44264ED7B1DCCE71CB2",
+  "source_sha256": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03",
+  "source_url": "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz",
+  "version": "3.5.10"
+}
