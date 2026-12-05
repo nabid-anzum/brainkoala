@@ -341,3 +341,36 @@ if(BUILD_TESTING)
         )
     endforeach()
 endif()
+
+# Portable projection execution uses the standard
+# library threading facilities, not a GPU runtime.
+
+find_package(Threads REQUIRED)
+
+target_link_libraries(
+    brainkoala_core PRIVATE Threads::Threads
+)
+
+if(BUILD_TESTING)
+    add_executable(
+        brainkoala_projection_tests
+        tests/projection_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_projection_tests PRIVATE
+        brainkoala_core
+    )
+
+    bk_strict_warnings(brainkoala_projection_tests)
+
+    add_test(
+        NAME projection.blocked
+        COMMAND brainkoala_projection_tests blocked
+    )
+
+    add_test(
+        NAME projection.parallel
+        COMMAND brainkoala_projection_tests parallel
+    )
+endif()

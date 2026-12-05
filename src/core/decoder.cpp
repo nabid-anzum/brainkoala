@@ -1,7 +1,13 @@
 #include "brainkoala/core/decoder.hpp"
+#include "brainkoala/core/projection.hpp"
 #include "brainkoala/core/ops.hpp"
 
 #include <array>
+#include <atomic>
+#include <cfenv>
+#include <exception>
+#include <system_error>
+#include <thread>
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
@@ -10,6 +16,49 @@
 #include <utility>
 
 namespace brainkoala::core {
+
+namespace {
+
+thread_local ProjectionMode projection_mode =
+    ProjectionMode::scalar;
+
+// At most one extra projection thread across concurrent
+// calls in this process. Caller threads are controlled
+// separately by the future inference scheduler.
+
+std::atomic_flag auxiliary_busy = ATOMIC_FLAG_INIT;
+
+struct AuxiliaryGuard final {
+    ~AuxiliaryGuard() {
+        auxiliary_busy.clear(std::memory_order_release);
+    }
+};
+
+} // namespace
+
+ProjectionMode current_projection_mode() noexcept {
+    return projection_mode;
+}
+
+ScopedProjectionMode::ScopedProjectionMode(
+    ProjectionMode mode
+) : previous_(projection_mode) {
+    switch (mode) {
+        case ProjectionMode::scalar:
+        case ProjectionMode::blocked:
+        case ProjectionMode::parallel:
+            projection_mode = mode;
+            break;
+        default:
+            throw std::invalid_argument(
+                "Invalid projection execution mode"
+            );
+    }
+}
+
+ScopedProjectionMode::~ScopedProjectionMode() noexcept {
+    projection_mode = previous_;
+}
 
 namespace {
 
@@ -137,6 +186,177 @@ Tensor project(
 
     Tensor result(output_dimensions, budget);
     auto y = result.values();
+
+
+    if (
+        projection_mode != ProjectionMode::scalar &&
+        std::fegetround() == FE_TONEAREST
+    ) {
+        // Each accumulator uses the original sequence
+        // of products and additions, in double precision.
+        // Tiling changes independent-output scheduling,
+        // not the reduction order within a dot product.
+
+        auto blocked = [&](std::size_t begin,
+                           std::size_t end) {
+
+            const float* xp = x.data();
+            const float* wp = w.data();
+            float* yp = y.data();
+
+            std::size_t r = 0;
+
+            // Reuse each weight row across four input
+            // rows during prompt prefill.
+
+            for (; rows-r >= 4; r += 4) {
+                const float* x0 = xp+r*width;
+                const float* x1 = x0+width;
+                const float* x2 = x1+width;
+                const float* x3 = x2+width;
+
+                for (std::size_t o=begin; o<end; ++o) {
+                    const float* weight_row =
+                        wp+o*width;
+
+                    double a=0.0;
+                    double b=0.0;
+                    double c=0.0;
+                    double d=0.0;
+
+                    for (std::size_t i=0; i<width; ++i) {
+                        const double value =
+                            static_cast<double>(weight_row[i]);
+
+                        a += static_cast<double>(x0[i])*value;
+                        b += static_cast<double>(x1[i])*value;
+                        c += static_cast<double>(x2[i])*value;
+                        d += static_cast<double>(x3[i])*value;
+                    }
+
+                    yp[r*outputs+o] = checked_float(a);
+                    yp[(r+1)*outputs+o] = checked_float(b);
+                    yp[(r+2)*outputs+o] = checked_float(c);
+                    yp[(r+3)*outputs+o] = checked_float(d);
+                }
+            }
+
+            // Incremental decoding and remaining input
+            // rows reuse the input across four outputs.
+
+            for (; r<rows; ++r) {
+                const float* xr = xp+r*width;
+                std::size_t o = begin;
+
+                for (; end-o >= 4; o += 4) {
+                    const float* w0 = wp+o*width;
+                    const float* w1 = w0+width;
+                    const float* w2 = w1+width;
+                    const float* w3 = w2+width;
+
+                    double a=0.0;
+                    double b=0.0;
+                    double c=0.0;
+                    double d=0.0;
+
+                    for (std::size_t i=0; i<width; ++i) {
+                        const double value =
+                            static_cast<double>(xr[i]);
+
+                        a += value*static_cast<double>(w0[i]);
+                        b += value*static_cast<double>(w1[i]);
+                        c += value*static_cast<double>(w2[i]);
+                        d += value*static_cast<double>(w3[i]);
+                    }
+
+                    yp[r*outputs+o] = checked_float(a);
+                    yp[r*outputs+o+1] = checked_float(b);
+                    yp[r*outputs+o+2] = checked_float(c);
+                    yp[r*outputs+o+3] = checked_float(d);
+                }
+
+                for (; o<end; ++o) {
+                    const float* wr = wp+o*width;
+                    double sum=0.0;
+
+                    for (std::size_t i=0; i<width; ++i) {
+                        sum +=
+                            static_cast<double>(xr[i]) *
+                            static_cast<double>(wr[i]);
+                    }
+
+                    yp[r*outputs+o] = checked_float(sum);
+                }
+            }
+        };
+
+        // Avoid multiplication overflow when deciding
+        // whether parallel work is large enough.
+
+        constexpr std::size_t threshold = 262144;
+
+        const auto minimum_outputs =
+            threshold/width +
+            static_cast<std::size_t>(
+                threshold%width != 0
+            );
+
+        const bool parallel =
+            projection_mode == ProjectionMode::parallel &&
+            outputs >= 8 &&
+            y.size() >= minimum_outputs;
+
+        if (
+            !parallel ||
+            auxiliary_busy.test_and_set(
+                std::memory_order_acquire
+            )
+        ) {
+            blocked(0,outputs);
+            return result;
+        }
+
+        const AuxiliaryGuard guard;
+        const auto middle = outputs/2;
+
+        std::exception_ptr worker_error;
+        std::exception_ptr caller_error;
+
+        std::thread worker;
+
+        try {
+            worker = std::thread([&] {
+                try {
+                    blocked(middle,outputs);
+                } catch (...) {
+                    worker_error = std::current_exception();
+                }
+            });
+        } catch (const std::system_error&) {
+            // Resource exhaustion during thread creation
+            // must not make inference unavailable.
+            blocked(0,outputs);
+            return result;
+        }
+
+        try {
+            blocked(0,middle);
+        } catch (...) {
+            caller_error = std::current_exception();
+        }
+
+        worker.join();
+
+        if (caller_error) {
+            std::rethrow_exception(caller_error);
+        }
+
+        if (worker_error) {
+            std::rethrow_exception(worker_error);
+        }
+
+        return result;
+    }
 
     for (std::size_t r = 0; r < rows; ++r) {
         for (std::size_t o = 0; o < outputs; ++o) {
