@@ -501,3 +501,55 @@ if(BRAINKOALA_ENABLE_TLS)
 
     endif()
 endif()
+
+# Portable assignment lifecycle. The initial private
+# executables use the Linux TLS transport backend.
+
+if(BUILD_TESTING)
+
+    add_executable(
+        brainkoala_assignment_tests
+        tests/assignment_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_assignment_tests PRIVATE
+        brainkoala_protocol
+    )
+
+    bk_strict_warnings(brainkoala_assignment_tests)
+
+    add_test(
+        NAME distributed.assignment
+        COMMAND brainkoala_assignment_tests
+    )
+
+endif()
+
+if(BRAINKOALA_ENABLE_TLS)
+
+    add_executable(
+        bk_partition_worker
+        src/distributed/partition_worker.cpp
+    )
+
+    target_link_libraries(
+        bk_partition_worker PRIVATE
+        brainkoala_transport
+    )
+
+    bk_strict_warnings(bk_partition_worker)
+
+    add_executable(
+        bk_partition_controller
+        src/distributed/partition_controller.cpp
+    )
+
+    target_link_libraries(
+        bk_partition_controller PRIVATE
+        brainkoala_transport
+    )
+
+    bk_strict_warnings(bk_partition_controller)
+
+endif()
