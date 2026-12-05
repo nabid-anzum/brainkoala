@@ -1,0 +1,76 @@
+# BrainKoala
+
+**Shared computing. Intelligence for everyone.**
+
+BrainKoala is an independent C++ distributed AI
+inference infrastructure designed to coordinate
+voluntarily contributed consumer computing resources.
+
+## Project goals
+
+- Independent C++ inference engine.
+- Centralized coordination and distributed execution.
+- Cross-platform heterogeneous hardware support.
+- Dynamic resource allocation.
+- Centrally managed model selection.
+- Verified resource contribution accounting.
+- Internal computing credits redeemable for AI inference.
+- Contributor-controlled resource limits.
+- Secure and transparent operation.
+
+## Current implementation
+
+Version 0.0.1 establishes the initial engineering
+foundation:
+
+- Checked FP32 matrix representation.
+- Portable CPU matrix multiplication.
+- Replaceable computation backend interface.
+- Checked integer credit arithmetic.
+- Separate model token usage accounting types.
+- Automated numerical and boundary tests.
+
+Full transformer inference, distributed execution,
+resource metering, the credit ledger and public worker
+software are not implemented yet.
+
+## Build
+
+A C++20-compatible compiler, CMake and a suitable
+native build tool are required for development.
+
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+    cmake --build build
+    ctest --test-dir build --output-on-failure
+
+The production worker distribution will not require
+users to install development tools.
+
+## Licensing
+
+BrainKoala source code is licensed under the
+Apache License, Version 2.0.
+
+See [LICENSE](LICENSE) for the full license text.
+
+Model weights and third-party components are
+subject to their respective licenses.
+
+Public worker enrollment and production network
+deployment have not yet been authorized.
+
+## Development quality
+
+The repository includes a cross-platform CI matrix
+for Linux, macOS and Windows in Debug and Release
+configurations.
+
+Configured CI platforms are not claims of verified
+runtime compatibility until their tests pass.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and
+[SECURITY.md](SECURITY.md).
+
+## Project website
+
+https://brainkoala.com

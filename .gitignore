@@ -1,0 +1,17 @@
+/build/
+/build-*/
+/out/
+/.cache/
+/runtime/
+/models/
+/backups/
+/toolchains/
+CMakeUserPresets.json
+PROJECT_CONTEXT*
+*.safetensors
+*.gguf
+*.pem
+*.key
+.env
+.env.*
+.DS_Store
