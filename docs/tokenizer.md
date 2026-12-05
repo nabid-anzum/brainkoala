@@ -67,3 +67,5 @@ in otherwise valid UTF-8 input. It is not a guarantee of
 lossless encoding for every input or model.
 
 Reserved byte-alphabet overlaps remain rejected.
+
+See [tokenizer data provenance](tokenizer-provenance.md) for reproduction and upstream notices.

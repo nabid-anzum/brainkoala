@@ -1,0 +1,56 @@
+{
+  "asset_sha256": {
+    "config.json": "8eb740e8bbe4cff95ea7b4588d17a2432deb16e8075bc5828ff7ba9be94d982a",
+    "generation_config.json": "87b916edaaab66b3899b9d0dd0752727dff6666686da0504d89ae0a6e055a013",
+    "tokenizer.json": "9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c",
+    "tokenizer_config.json": "4ec77d44f62efeb38d7e044a1db318f6a939438425312dfa333b8382dbad98df"
+  },
+  "generated_table_sha256": "dbd844823b384315d31befb08f478d2fd115311a7a43c6620ca97efa65f27412",
+  "generator_sha256": "c23c04d814f282d2e66e2fe6e6cc49b530c520c49ff986e485c2d467cb9cb2c2",
+  "model": "HuggingFaceTB/SmolLM2-135M-Instruct",
+  "model_card_sha256": "4f97533ad95b1b2fea15fbc075c01b94578ebdd7c8138888fa43fa3abd530dc4",
+  "model_license": "Apache-2.0",
+  "model_revision": "12fd25f77366fa6b3b4b768ec3050bf629380bac",
+  "model_weight_sha256": "5af571cbf074e6d21a03528d2330792e532ca608f24ac70a143f6b369968ab8c",
+  "preserved_notices": [
+    {
+      "origin": "tokenizers-sdist",
+      "path": "third_party/tokenizer_reference/licenses/tokenizers-sdist/tokenizers-0.23.3/tokenizers/LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "source": "tokenizers-0.23.3/tokenizers/LICENSE"
+    },
+    {
+      "origin": "unicode",
+      "path": "third_party/tokenizer_reference/licenses/unicode/UNICODE-LICENSE.txt",
+      "sha256": "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96",
+      "source": "UNICODE-LICENSE.txt"
+    }
+  ],
+  "randomized_fixtures_sha256": "a532ef6b72a4e9816387c041c321dd5109e26df9a8cea7cbbcb8acf1bc88bdc9",
+  "recorded_utc": "2026-12-05T22:40:47.663075+00:00",
+  "reference_container_image": "sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64",
+  "reference_package": "tokenizers",
+  "reference_publishing_commit": "301277072263fb3830eb66eec7e47adadf76f1dc",
+  "reference_release": "https://pypi.org/project/tokenizers/0.23.3/",
+  "reference_runtime_dependency": false,
+  "reference_source_archive": "tokenizers-0.23.3.tar.gz",
+  "reference_source_archive_sha256": "cded33237c77caeef62944d32aa9a7ef42bdce2b3497e18d137e072a8c4be438",
+  "reference_version": "0.23.3",
+  "reference_wheel": "tokenizers-0.23.3-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+  "reference_wheel_sha256": "376851d22bcf9d650a5c3090bb83e6cf9e895fbf0595369fa4cd43c1f69b5f87",
+  "repository_license_fallback_used": false,
+  "source_license_metadata": {
+    "License": [],
+    "License-Expression": [],
+    "License-File": []
+  },
+  "source_notice_count": 1,
+  "underlying_unicode_version": "Not independently established",
+  "unicode_license_source": "https://www.unicode.org/license.txt",
+  "wheel_license_metadata": {
+    "License": [],
+    "License-Expression": [],
+    "License-File": []
+  },
+  "wheel_notice_count": 0
+}

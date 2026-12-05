@@ -7,3 +7,6 @@ CMakeLists.txt text eol=lf
 # Preserve verified upstream dependency bytes.
 third_party/nlohmann/json.hpp -text
 third_party/nlohmann/LICENSE.MIT -text
+
+# Preserve upstream license and notice bytes.
+third_party/tokenizer_reference/licenses/** -text
