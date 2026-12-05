@@ -104,3 +104,19 @@ See [attention and cache](docs/attention-and-cache.md).
 
 This is a numerical execution foundation. Full model
 inference and distributed recovery remain pending.
+
+## Reference decoder layer
+
+The core includes configurable linear projections
+and a Llama-compatible reference decoder layer
+with per-session KV-cache rollback.
+
+See [decoder layer](docs/decoder-layer.md).
+
+## Consumer hardware first
+
+Specialized accelerator purchases are not required.
+BrainKoala targets existing consumer devices using
+portable CPU execution and optional acceleration.
+
+See [consumer hardware](docs/consumer-hardware.md).

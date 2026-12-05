@@ -160,3 +160,28 @@ if(BUILD_TESTING)
         )
     endforeach()
 endif()
+
+target_sources(brainkoala_core PRIVATE
+    src/core/decoder.cpp
+)
+
+if(BUILD_TESTING)
+    add_executable(
+        brainkoala_decoder_tests
+        tests/decoder_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_decoder_tests PRIVATE
+        brainkoala_core
+    )
+
+    bk_strict_warnings(brainkoala_decoder_tests)
+
+    foreach(case linear reference incremental rollback guards memory isolation)
+        add_test(
+            NAME decoder.${case}
+            COMMAND brainkoala_decoder_tests ${case}
+        )
+    endforeach()
+endif()
