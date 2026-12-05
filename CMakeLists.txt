@@ -374,3 +374,43 @@ if(BUILD_TESTING)
         COMMAND brainkoala_projection_tests parallel
     )
 endif()
+
+# Distributed execution wire-format library.
+
+add_library(brainkoala_protocol STATIC
+    src/protocol/frame.cpp
+)
+
+target_include_directories(brainkoala_protocol PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_link_libraries(brainkoala_protocol PUBLIC
+    brainkoala_core
+)
+
+bk_strict_warnings(brainkoala_protocol)
+
+if(BUILD_TESTING)
+    add_executable(
+        brainkoala_protocol_tests
+        tests/protocol_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_protocol_tests PRIVATE
+        brainkoala_protocol
+    )
+
+    bk_strict_warnings(brainkoala_protocol_tests)
+
+    foreach(case
+        wire tokens tensors fragmentation
+        invalid-header invalid-payload binding budget
+    )
+        add_test(
+            NAME protocol.${case}
+            COMMAND brainkoala_protocol_tests ${case}
+        )
+    endforeach()
+endif()
