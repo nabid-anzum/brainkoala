@@ -83,3 +83,14 @@ See [memory budgeting](docs/memory-budget.md).
 
 Payload accounting is not yet a complete worker
 resource limit or contribution settlement system.
+
+## Transformer operations
+
+The portable reference core includes residual
+addition, RMS normalization, SiLU, SwiGLU,
+stable softmax and Llama-style rotary embeddings.
+
+See [transformer operations](docs/transformer-operations.md)
+and [scalable model deployment](docs/model-deployment.md).
+
+Complete language model inference is not implemented yet.
