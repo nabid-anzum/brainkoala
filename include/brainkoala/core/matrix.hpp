@@ -1,8 +1,9 @@
 #pragma once
 
+#include "brainkoala/core/tensor.hpp"
+
 #include <cstddef>
 #include <span>
-#include <vector>
 
 namespace brainkoala::core {
 
@@ -12,6 +13,12 @@ public:
         std::size_t rows,
         std::size_t columns,
         std::size_t max_bytes
+    );
+
+    Matrix(
+        std::size_t rows,
+        std::size_t columns,
+        const MemoryBudget& budget
     );
 
     Matrix(const Matrix&) = delete;
@@ -45,7 +52,7 @@ public:
 private:
     std::size_t rows_;
     std::size_t columns_;
-    std::vector<float> values_;
+    Tensor tensor_;
 };
 
 } // namespace brainkoala::core

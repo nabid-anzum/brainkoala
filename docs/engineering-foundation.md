@@ -60,3 +60,8 @@ Exact package snapshot pinning and independent
 reproducibility verification remain future tasks.
 
 No user-facing worker release may require Docker.
+
+## Subsequent memory foundation
+
+See [memory-budget.md](memory-budget.md) for shared
+allocation accounting and its current limitations.

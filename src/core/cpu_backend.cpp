@@ -11,7 +11,7 @@ std::string_view PortableCpuBackend::id() const noexcept {
 Matrix PortableCpuBackend::matmul(
     const Matrix& left,
     const Matrix& right,
-    std::size_t max_output_bytes
+    const MemoryBudget& budget
 ) const {
     if (left.rows() == 0 ||
         left.columns() == 0 ||
@@ -26,7 +26,7 @@ Matrix PortableCpuBackend::matmul(
     Matrix result(
         left.rows(),
         right.columns(),
-        max_output_bytes
+        budget
     );
 
     const auto a = left.values();

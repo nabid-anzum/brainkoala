@@ -78,3 +78,35 @@ if(BUILD_TESTING)
         )
     endforeach()
 endif()
+
+find_package(Threads REQUIRED)
+
+target_sources(brainkoala_core PRIVATE
+    src/core/memory.cpp
+    src/core/tensor.cpp
+)
+
+target_link_libraries(
+    brainkoala_core PUBLIC Threads::Threads
+)
+
+if(BUILD_TESTING)
+    add_executable(
+        brainkoala_memory_tests
+        tests/memory_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_memory_tests PRIVATE
+        brainkoala_core
+    )
+
+    bk_strict_warnings(brainkoala_memory_tests)
+
+    foreach(case shape budget move backend concurrency)
+        add_test(
+            NAME memory.${case}
+            COMMAND brainkoala_memory_tests ${case}
+        )
+    endforeach()
+endif()

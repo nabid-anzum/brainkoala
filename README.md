@@ -74,3 +74,12 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and
 ## Project website
 
 https://brainkoala.com
+
+## Aggregate memory management
+
+The core includes checked multidimensional FP32
+tensors and shared memory reservation budgets.
+See [memory budgeting](docs/memory-budget.md).
+
+Payload accounting is not yet a complete worker
+resource limit or contribution settlement system.
