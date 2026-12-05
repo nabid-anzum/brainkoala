@@ -19,9 +19,13 @@ Please do not publish exploitable vulnerabilities,
 credentials, private model data or personal information
 in public GitHub issues.
 
-Before public repository publication, the project
-maintainer must establish and document a private
-vulnerability reporting channel.
+Report security vulnerabilities privately using
+GitHub private vulnerability reporting:
+
+https://github.com/nabid-anzum/brainkoala/security/advisories/new
+
+Do not disclose exploitable vulnerabilities
+through public issues or pull requests.
 
 ## Security requirements
 
