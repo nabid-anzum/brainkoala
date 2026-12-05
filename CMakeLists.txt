@@ -305,3 +305,39 @@ if(BUILD_TESTING)
         )
     endforeach()
 endif()
+
+target_sources(brainkoala_core PRIVATE
+    src/core/tokenizer.cpp
+)
+
+target_include_directories(brainkoala_core SYSTEM PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+
+if(BUILD_TESTING)
+    add_executable(
+        brainkoala_tokenizer_tests
+        tests/tokenizer_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_tokenizer_tests PRIVATE
+        brainkoala_core
+    )
+
+    target_include_directories(
+        brainkoala_tokenizer_tests SYSTEM PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+    )
+
+    bk_strict_warnings(brainkoala_tokenizer_tests)
+
+    foreach(case bpe guards chat)
+        add_test(
+            NAME tokenizer.${case}
+            COMMAND brainkoala_tokenizer_tests
+                ${case}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures
+        )
+    endforeach()
+endif()

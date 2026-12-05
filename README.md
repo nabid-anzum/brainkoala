@@ -166,3 +166,11 @@ See [token generation](docs/token-generation.md).
 
 Text tokenization and distributed generation remain
 separate development milestones.
+
+## Native text tokenization
+
+BrainKoala implements bounded byte-level BPE encoding,
+decoding, explicit special-token handling and supported
+chat formatting in C++.
+
+See [native text tokenization](docs/tokenizer.md).
