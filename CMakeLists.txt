@@ -135,3 +135,28 @@ if(BUILD_TESTING)
         )
     endforeach()
 endif()
+
+target_sources(brainkoala_core PRIVATE
+    src/core/attention.cpp
+)
+
+if(BUILD_TESTING)
+    add_executable(
+        brainkoala_attention_tests
+        tests/attention_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_attention_tests PRIVATE
+        brainkoala_core
+    )
+
+    bk_strict_warnings(brainkoala_attention_tests)
+
+    foreach(case causal grouped numeric incremental restore guards budget isolation)
+        add_test(
+            NAME attention.${case}
+            COMMAND brainkoala_attention_tests ${case}
+        )
+    endforeach()
+endif()

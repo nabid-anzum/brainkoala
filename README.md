@@ -94,3 +94,13 @@ See [transformer operations](docs/transformer-operations.md)
 and [scalable model deployment](docs/model-deployment.md).
 
 Complete language model inference is not implemented yet.
+
+## Attention and session cache
+
+The core includes scaled causal grouped-query attention
+and bounded per-session key/value cache storage.
+
+See [attention and cache](docs/attention-and-cache.md).
+
+This is a numerical execution foundation. Full model
+inference and distributed recovery remain pending.
