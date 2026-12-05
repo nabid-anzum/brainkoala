@@ -210,3 +210,43 @@ if(BUILD_TESTING)
         )
     endforeach()
 endif()
+
+file(SHA256
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann/json.hpp"
+    BK_JSON_SHA256
+)
+
+if(NOT BK_JSON_SHA256 STREQUAL
+    "aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63"
+)
+    message(FATAL_ERROR "Pinned JSON dependency mismatch")
+endif()
+
+target_sources(brainkoala_core PRIVATE
+    src/core/safetensors.cpp
+)
+
+target_include_directories(brainkoala_core SYSTEM PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann"
+)
+
+if(BUILD_TESTING)
+    add_executable(
+        brainkoala_safetensors_tests
+        tests/safetensors_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_safetensors_tests PRIVATE
+        brainkoala_core
+    )
+
+    bk_strict_warnings(brainkoala_safetensors_tests)
+
+    foreach(case formats numeric header json schema ranges selective budget)
+        add_test(
+            NAME safetensors.${case}
+            COMMAND brainkoala_safetensors_tests ${case}
+        )
+    endforeach()
+endif()

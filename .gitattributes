@@ -3,3 +3,7 @@
 *.hpp text eol=lf
 *.sh text eol=lf
 CMakeLists.txt text eol=lf
+
+# Preserve verified upstream dependency bytes.
+third_party/nlohmann/json.hpp -text
+third_party/nlohmann/LICENSE.MIT -text

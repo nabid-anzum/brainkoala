@@ -132,3 +132,13 @@ See [model execution](docs/model-execution.md).
 
 Real pretrained model loading and distributed
 network inference remain pending.
+
+## Model weight loading
+
+The reference core supports bounded SafeTensors
+metadata parsing and selective FP32, FP16 and BF16
+weight decoding.
+
+See [weight loading](docs/weight-loading.md).
+
+Complete pretrained-model execution remains pending.
