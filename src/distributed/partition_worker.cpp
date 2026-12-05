@@ -18,11 +18,17 @@ int main(int argc,char** argv) {
     try {
 
         require(
-            argc==9,
+            argc==9 ||
+            (argc==10 && std::string_view(argv[9])=="CHAT"),
             "Expected stage, port, request, session, model, epoch, memory MiB, consent"
         );
 
         signal_policy();
+
+        const Limits limits=
+            argc==10
+                ? runtime::chat_limits
+                : runtime::limits;
 
         const auto stage_value=number(argv[1]);
         const auto port_value=number(argv[2]);
@@ -52,7 +58,7 @@ int main(int argc,char** argv) {
 
         const Consent consent{
             std::string_view(argv[8])=="YES",
-            budget_bytes,8,1
+            budget_bytes,limits.context_limit,1
         };
 
         WorkerState state(
@@ -69,7 +75,7 @@ int main(int argc,char** argv) {
                 config.model.layer_count==30 &&
                 config.model.decoder.hidden_size==576 &&
                 config.model.vocabulary_size==49152 &&
-                config.model.max_context>=8,
+                config.model.max_context>=limits.context_limit,
                 "Unexpected pinned model configuration"
             );
 
@@ -94,7 +100,9 @@ int main(int argc,char** argv) {
                 "Loaded partition differs from assignment"
             );
 
-            auto session=model->create_session(8);
+            auto session=model->create_session(
+                limits.context_limit
+            );
 
             const std::string filename=
                 "worker-"+std::to_string(stage);

@@ -283,6 +283,7 @@ endif()
 
 target_sources(brainkoala_core PRIVATE
     src/core/generation.cpp
+    src/core/sampler.cpp
 )
 
 if(BUILD_TESTING)
@@ -551,5 +552,22 @@ if(BRAINKOALA_ENABLE_TLS)
     )
 
     bk_strict_warnings(bk_partition_controller)
+
+endif()
+
+if(BRAINKOALA_ENABLE_TLS)
+
+    add_executable(
+        bk_chat_controller
+        src/distributed/chat_controller.cpp
+    )
+
+    target_link_libraries(
+        bk_chat_controller PRIVATE
+        brainkoala_transport
+        brainkoala_core
+    )
+
+    bk_strict_warnings(bk_chat_controller)
 
 endif()

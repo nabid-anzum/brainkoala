@@ -29,6 +29,11 @@ inline constexpr Limits limits{
     576,49152,8,8,2U*1024U*1024U
 };
 
+// Separate bounded chat execution profile.
+inline constexpr Limits chat_limits{
+    576,49152,128,8,2U*1024U*1024U
+};
+
 inline constexpr const char* controller_name=
     "controller.test.brainkoala.invalid";
 
