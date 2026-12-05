@@ -120,3 +120,15 @@ BrainKoala targets existing consumer devices using
 portable CPU execution and optional acceleration.
 
 See [consumer hardware](docs/consumer-hardware.md).
+
+## Multi-layer model execution
+
+The reference core supports token embeddings,
+configurable decoder-layer partitions, independent
+session caches, final normalization and vocabulary
+projection.
+
+See [model execution](docs/model-execution.md).
+
+Real pretrained model loading and distributed
+network inference remain pending.

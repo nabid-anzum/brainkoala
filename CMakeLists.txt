@@ -185,3 +185,28 @@ if(BUILD_TESTING)
         )
     endforeach()
 endif()
+
+target_sources(brainkoala_core PRIVATE
+    src/core/model.cpp
+)
+
+if(BUILD_TESTING)
+    add_executable(
+        brainkoala_model_tests
+        tests/model_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_model_tests PRIVATE
+        brainkoala_core
+    )
+
+    bk_strict_warnings(brainkoala_model_tests)
+
+    foreach(case reference untied incremental partition rollback replay guards memory isolation)
+        add_test(
+            NAME model.${case}
+            COMMAND brainkoala_model_tests ${case}
+        )
+    endforeach()
+endif()
