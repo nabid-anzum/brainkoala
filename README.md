@@ -155,3 +155,14 @@ The real-model integration test compares complete,
 incremental and partitioned token-ID inference.
 Independent reference validation and natural
 language generation remain subsequent milestones.
+
+## Independent token generation
+
+BrainKoala includes deterministic greedy generation,
+temperature/top-k/top-p sampling, bounded sessions,
+transactional token commits and explicit token usage.
+
+See [token generation](docs/token-generation.md).
+
+Text tokenization and distributed generation remain
+separate development milestones.

@@ -97,6 +97,16 @@ public:
     bool is_last() const noexcept;
 
     [[nodiscard]]
+    const ModelConfig& config() const noexcept {
+        return config_;
+    }
+
+    [[nodiscard]]
+    const MemoryBudget& memory_budget() const noexcept {
+        return budget_;
+    }
+
+    [[nodiscard]]
     Session create_session(std::size_t capacity) const;
 
     // First partition only.

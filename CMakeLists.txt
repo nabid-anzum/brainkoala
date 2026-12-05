@@ -280,3 +280,28 @@ if(BUILD_TESTING)
         )
     endforeach()
 endif()
+
+target_sources(brainkoala_core PRIVATE
+    src/core/generation.cpp
+)
+
+if(BUILD_TESTING)
+    add_executable(
+        brainkoala_generation_tests
+        tests/generation_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_generation_tests PRIVATE
+        brainkoala_core
+    )
+
+    bk_strict_warnings(brainkoala_generation_tests)
+
+    foreach(case greedy sampling guards limits cancellation rollback isolation memory)
+        add_test(
+            NAME generation.${case}
+            COMMAND brainkoala_generation_tests ${case}
+        )
+    endforeach()
+endif()
