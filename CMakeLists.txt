@@ -688,3 +688,20 @@ if(BUILD_TESTING)
     )
 
 endif()
+
+if(BRAINKOALA_ENABLE_TLS AND BUILD_TESTING)
+
+    add_executable(
+        bk_concurrent_inference
+        tests/concurrent_inference.cpp
+    )
+
+    target_link_libraries(
+        bk_concurrent_inference PRIVATE
+        brainkoala_protocol
+        Threads::Threads
+    )
+
+    bk_strict_warnings(bk_concurrent_inference)
+
+endif()
