@@ -102,6 +102,8 @@ struct DeviceView final {
     Offer offer{};
     std::optional<Reservation> reservation;
     Resources schedulable{};
+    Resources domain_limit{};
+    std::uint64_t policy_revision=0;
 };
 
 struct Snapshot final {
@@ -266,6 +268,7 @@ public:
 
         record->connected=true;
         record->sequence=0;
+        record->policy_revision=1;
         record->offer=offer;
         record->lease_until=now+lease_seconds_;
 
@@ -298,6 +301,28 @@ public:
             !can_renew(now)
         ) {
             return false;
+        }
+
+        // Ordinary available-memory fluctuations do
+        // not invalidate an otherwise compatible profile.
+        // Changes to consent, physical capabilities or
+        // local enable/drain policy do invalidate it.
+        const bool changed=
+            record->offer.physical!=offer.physical ||
+            record->offer.consent!=offer.consent ||
+            record->offer.enabled!=offer.enabled ||
+            record->offer.draining!=offer.draining;
+
+        if (changed) {
+
+            if (
+                record->policy_revision==
+                    std::numeric_limits<std::uint64_t>::max()
+            ) {
+                return false;
+            }
+
+            ++record->policy_revision;
         }
 
         record->sequence=sequence;
@@ -379,7 +404,8 @@ public:
         std::span<const Connection> connections,
         std::span<const Resources> needs,
         Tick now,
-        std::span<const Allocation> roles={}
+        std::span<const Allocation> roles={},
+        std::span<const std::uint64_t> heartbeat_sequences={}
     ) {
         const std::lock_guard lock(mutex_);
         advance(now);
@@ -391,6 +417,10 @@ public:
             count>maximum_devices ||
             needs.size()!=count ||
             (!roles.empty() && roles.size()!=count) ||
+            (
+                !heartbeat_sequences.empty() &&
+                heartbeat_sequences.size()!=count
+            ) ||
             next_serial_>
                 std::numeric_limits<std::uint64_t>::max()-count
         ) {
@@ -415,6 +445,10 @@ public:
 
             if (
                 !matches(record,connections[i]) ||
+                (
+                    !heartbeat_sequences.empty() &&
+                    record->sequence!=heartbeat_sequences[i]
+                ) ||
                 !positive(needs[i]) ||
                 !fits(needs[i],schedulable(*record,now))
             ) {
@@ -651,7 +685,9 @@ public:
             record->lease_until,
             record->offer,
             record->reservation,
-            schedulable(*record,now)
+            schedulable(*record,now),
+            record->enrollment.domain_limit,
+            record->policy_revision
         };
     }
 
@@ -747,6 +783,7 @@ private:
         Offer offer{};
         std::uint64_t epoch=0;
         std::uint64_t sequence=0;
+        std::uint64_t policy_revision=0;
         Tick lease_until=0;
         bool connected=false;
 

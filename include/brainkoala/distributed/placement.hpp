@@ -158,33 +158,128 @@ inline std::optional<LinkMetrics> summarize(
     };
 }
 
-// Profile pins a measurement to an authenticated connection
-// epoch and exact model binding.
-//
-// A zero stage service time means that the device has not
-// demonstrated compatibility with that partition.
-struct Profile final {
-
-    fl::Connection owner{};
-
-    bp::ModelDigest model{};
-
-    fl::Tick measured_at=0;
-
-    LinkMetrics link{};
-
-    std::array<std::uint64_t,stage_count>
-        decode_us{};
-};
-
 struct StageNeed final {
 
     fl::Resources resources{};
 
-    // Expected application-frame sizes for one decode row.
+    // Application bytes in each direction for one row.
     std::uint64_t input_bytes=0;
     std::uint64_t output_bytes=0;
+
+    bool operator==(const StageNeed&) const=default;
 };
+
+// These are controller-observed acknowledged service
+// durations, not worker-reported neural kernel timing.
+struct Calibration final {
+
+    StageNeed need{};
+    fl::Tick measured_at=0;
+
+    std::array<std::uint64_t,3> service_us{};
+};
+
+struct Profile final {
+
+    fl::Connection owner{};
+    bp::ModelDigest model{};
+
+    // Independent link observation timestamp.
+    fl::Tick measured_at=0;
+
+    LinkMetrics link{};
+
+    // Legacy compute-only estimates, retained for the
+    // existing portable placement foundation.
+    std::array<std::uint64_t,stage_count> decode_us{};
+
+    // Measured admission requires a matching live
+    // resource-policy revision and calibrated stages.
+    std::uint64_t policy_revision=0;
+
+    std::array<
+        std::optional<Calibration>,
+        stage_count
+    > calibration{};
+};
+
+enum class CostBasis {
+    compute_only,
+    acknowledged_service
+};
+
+enum class DomainMode {
+    distinct,
+    private_shared
+};
+
+inline bool fresh_measurement(
+    fl::Tick measured_at,
+    fl::Tick now,
+    fl::Tick maximum_age
+) noexcept {
+
+    return measured_at<=now &&
+        now-measured_at<=maximum_age;
+}
+
+inline bool valid_need(const StageNeed& need) noexcept {
+
+    return
+        fl::positive(need.resources) &&
+        fl::bounded(need.resources) &&
+        need.input_bytes>0 &&
+        need.input_bytes<=maximum_payload &&
+        need.output_bytes>0 &&
+        need.output_bytes<=maximum_payload;
+}
+
+inline bool valid_calibration(
+    const Calibration& value
+) noexcept {
+
+    return valid_need(value.need) &&
+        std::all_of(
+            value.service_us.begin(),
+            value.service_us.end(),
+            valid_duration
+        );
+}
+
+// Trusted controller-side recording after validated
+// execution and confirmed temporary resource release.
+inline bool record_calibration(
+    Profile& profile,
+    const fl::DeviceView& view,
+    std::size_t stage,
+    const Calibration& value
+) {
+
+    if (
+        stage>=stage_count ||
+        profile.calibration[stage] ||
+        profile.owner.device!=view.device ||
+        profile.owner.epoch!=view.epoch ||
+        profile.model==bp::ModelDigest{} ||
+        profile.policy_revision==0 ||
+        profile.policy_revision!=view.policy_revision ||
+        !view.fresh ||
+        view.state!=fl::State::idle ||
+        view.reservation ||
+        !valid_calibration(value) ||
+        value.measured_at>=view.lease_until ||
+        !fl::fits(
+            value.need.resources,
+            view.schedulable
+        )
+    ) {
+        return false;
+    }
+
+    profile.calibration[stage]=value;
+
+    return true;
+}
 
 struct Request final {
 
@@ -203,6 +298,14 @@ struct Request final {
     std::uint32_t max_failure_ppm=100000;
 
     std::uint64_t max_step_us=1000000;
+
+    CostBasis basis=CostBasis::compute_only;
+
+    DomainMode domain_mode=DomainMode::distinct;
+
+    // Reduced redundancy must be explicitly requested.
+    // No implicit fallback from protected admission.
+    bool require_standby=true;
 };
 
 struct Slot final {
@@ -238,6 +341,10 @@ struct Plan final {
     // Predicted steady-state service time once the prepared
     // standby has recovered. Replay delay is not included.
     std::uint64_t estimated_replacement_step_us=0;
+
+    std::size_t count=slot_count;
+
+    DomainMode domain_mode=DomainMode::distinct;
 };
 
 inline bool valid_request(const Request& request) noexcept {
@@ -245,6 +352,21 @@ inline bool valid_request(const Request& request) noexcept {
     if (
         request.model==bp::ModelDigest{} ||
         request.protected_stage>=stage_count ||
+        (
+            request.basis!=CostBasis::compute_only &&
+            request.basis!=CostBasis::acknowledged_service
+        ) ||
+        (
+            request.domain_mode!=DomainMode::distinct &&
+            request.domain_mode!=DomainMode::private_shared
+        ) ||
+        (
+            request.basis==CostBasis::compute_only &&
+            (
+                request.domain_mode!=DomainMode::distinct ||
+                !request.require_standby
+            )
+        ) ||
         request.max_age_seconds==0 ||
         request.max_age_seconds>60 ||
         !valid_duration(request.max_round_trip_us) ||
@@ -351,7 +473,7 @@ struct Candidate final {
     // Zero denotes an ineligible partition assignment.
     std::array<std::uint64_t,stage_count> cost{};
 
-    fl::Tick valid_through=0;
+    std::array<fl::Tick,stage_count> valid_through{};
 };
 
 // This initial planner models serialized controller-relayed
@@ -431,7 +553,14 @@ inline std::optional<Plan> choose(
             view->reservation.has_value() ||
             view->lease_until<=now ||
             !fl::nonzero(view->domain) ||
-            !fl::positive(view->schedulable)
+            !fl::positive(view->schedulable) ||
+            (
+                request.basis==CostBasis::acknowledged_service &&
+                (
+                    profile.policy_revision==0 ||
+                    profile.policy_revision!=view->policy_revision
+                )
+            )
         ) {
             continue;
         }
@@ -442,7 +571,7 @@ inline std::optional<Plan> choose(
 
         candidate.profile=profile;
 
-        candidate.valid_through=std::min(
+        const auto link_expiry=std::min(
             saturating_add(
                 profile.measured_at,
                 request.max_age_seconds
@@ -455,10 +584,7 @@ inline std::optional<Plan> choose(
 
             const auto& need=request.stages[stage];
 
-            const auto compute=profile.decode_us[stage];
-
             if (
-                !valid_duration(compute) ||
                 !fl::fits(
                     need.resources,
                     view->schedulable
@@ -469,11 +595,7 @@ inline std::optional<Plan> choose(
 
             const auto& link=profile.link;
 
-            // Conservative serialized service estimate.
-            // This is a ranking heuristic, not a measured
-            // end-to-end p95 or a throughput guarantee.
-            const auto estimate=
-                compute+
+            const auto network_floor=
                 link.round_trip_p95_us+
                 link.jitter_us+
                 transfer_us(
@@ -485,8 +607,67 @@ inline std::optional<Plan> choose(
                     link.download_bytes_per_second
                 );
 
+            std::uint64_t estimate=0;
+
+            auto expires=link_expiry;
+
+            if (
+                request.basis==
+                    CostBasis::acknowledged_service
+            ) {
+
+                const auto& observed=
+                    profile.calibration[stage];
+
+                if (
+                    !observed ||
+                    !valid_calibration(*observed) ||
+                    observed->need!=need ||
+                    !fresh_measurement(
+                        observed->measured_at,
+                        now,
+                        request.max_age_seconds
+                    )
+                ) {
+                    continue;
+                }
+
+                const auto service_max=
+                    *std::max_element(
+                        observed->service_us.begin(),
+                        observed->service_us.end()
+                    );
+
+                // The acknowledged service measurement
+                // already includes transport. The live
+                // network estimate is a separate floor,
+                // never another additive full-service cost.
+                estimate=std::max(
+                    service_max,network_floor
+                );
+
+                expires=std::min(
+                    expires,
+                    saturating_add(
+                        observed->measured_at,
+                        request.max_age_seconds
+                    )
+                );
+
+            } else {
+
+                const auto compute=
+                    profile.decode_us[stage];
+
+                if (!valid_duration(compute)) continue;
+
+                estimate=compute+network_floor;
+            }
+
             if (estimate<=request.max_step_us) {
+
                 candidate.cost[stage]=estimate;
+                candidate.valid_through[stage]=expires;
             }
         }
 
@@ -503,9 +684,12 @@ inline std::optional<Plan> choose(
         }
     }
 
-    // One compatible prepared standby is mandatory.
-    // Four different trusted hardware domains are required.
-    if (candidates.size()<slot_count) {
+    const auto selected_count=
+        request.require_standby
+            ? slot_count
+            : stage_count;
+
+    if (candidates.size()<selected_count) {
         return std::nullopt;
     }
 
@@ -535,56 +719,178 @@ inline std::optional<Plan> choose(
         }
     );
 
+    const auto compatible=[&](
+        std::size_t a,std::size_t b
+    ) {
+
+        if (a==b) return false;
+
+        const bool shared=
+            candidates[a].view.domain==
+            candidates[b].view.domain;
+
+        return request.domain_mode==DomainMode::distinct
+            ? !shared
+            : shared;
+    };
+
+    const auto shared_capacity=[&](
+        const std::array<std::size_t,slot_count>& selected
+    ) {
+
+        if (
+            request.domain_mode==DomainMode::distinct
+        ) {
+            return true;
+        }
+
+        fl::Resources total{};
+
+        fl::Resources available{
+            fl::maximum_memory,
+            fl::maximum_threads
+        };
+
+        for (std::size_t n=0;n<selected_count;++n) {
+
+            const auto stage=
+                n<stage_count ? n : spare_stage;
+
+            const auto& need=request.stages[stage];
+
+            const auto& view=
+                candidates[selected[n]].view;
+
+            total.memory_bytes+=
+                need.resources.memory_bytes;
+
+            total.cpu_threads+=
+                need.resources.cpu_threads;
+
+            available=fl::minimum(
+                available,
+                fl::minimum(
+                    view.offer.available,
+                    view.domain_limit
+                )
+            );
+        }
+
+        // All workers still share one genuine capacity
+        // domain. Overlapping availability is not summed.
+        return fl::fits(total,available);
+    };
+
     std::optional<Plan> best;
 
     std::array<fl::Id,slot_count> best_ids{};
 
-    const auto count=candidates.size();
-
-    const auto make_slot=[&](
-        std::size_t index,
-        std::size_t stage,
-        fl::Allocation role
+    const auto consider=[&](
+        const std::array<std::size_t,slot_count>& selected,
+        std::uint64_t primary_cost,
+        std::uint64_t replacement_cost
     ) {
 
-        const auto& candidate=candidates[index];
+        if (!shared_capacity(selected)) return false;
 
-        return Slot{
-            candidate.profile.owner,
-            candidate.view.domain,
-            candidate.view.heartbeat_sequence,
-            request.stages[stage].resources,
-            stage,
-            role,
-            candidate.cost[stage]
-        };
+        std::array<fl::Id,slot_count> ids{};
+
+        for (std::size_t n=0;n<selected_count;++n) {
+
+            ids[n]=candidates[selected[n]].view.device;
+        }
+
+        const bool better=
+            !best ||
+            primary_cost<best->estimated_step_us ||
+            (
+                primary_cost==best->estimated_step_us &&
+                (
+                    replacement_cost<
+                        best->estimated_replacement_step_us ||
+                    (
+                        replacement_cost==
+                            best->estimated_replacement_step_us &&
+                        ids<best_ids
+                    )
+                )
+            );
+
+        if (better) {
+
+            Plan plan{};
+
+            plan.count=selected_count;
+            plan.domain_mode=request.domain_mode;
+            plan.model=request.model;
+            plan.protected_stage=
+                request.require_standby
+                    ? spare_stage
+                    : stage_count;
+
+            plan.planned_at=now;
+            plan.valid_through=
+                std::numeric_limits<fl::Tick>::max();
+
+            plan.estimated_step_us=primary_cost;
+
+            plan.estimated_replacement_step_us=
+                replacement_cost;
+
+            for (std::size_t n=0;n<selected_count;++n) {
+
+                const auto stage=
+                    n<stage_count ? n : spare_stage;
+
+                const auto& candidate=
+                    candidates[selected[n]];
+
+                plan.valid_through=std::min(
+                    plan.valid_through,
+                    candidate.valid_through[stage]
+                );
+
+                plan.slots[n]=Slot{
+                    candidate.profile.owner,
+                    candidate.view.domain,
+                    candidate.view.heartbeat_sequence,
+                    request.stages[stage].resources,
+                    stage,
+                    n<stage_count
+                        ? fl::Allocation::active
+                        : fl::Allocation::standby,
+                    candidate.cost[stage]
+                };
+            }
+
+            best=plan;
+            best_ids=ids;
+        }
+
+        return true;
     };
+
+    const auto count=candidates.size();
 
     for (std::size_t i=0;i<count;++i) {
 
-        const auto& first=candidates[i];
-
-        if (first.cost[0]==0) continue;
+        if (candidates[i].cost[0]==0) continue;
 
         for (std::size_t j=0;j<count;++j) {
 
-            const auto& middle=candidates[j];
-
             if (
-                middle.cost[1]==0 ||
-                middle.view.domain==first.view.domain
+                candidates[j].cost[1]==0 ||
+                !compatible(i,j)
             ) {
                 continue;
             }
 
             for (std::size_t k=0;k<count;++k) {
 
-                const auto& last=candidates[k];
-
                 if (
-                    last.cost[2]==0 ||
-                    last.view.domain==first.view.domain ||
-                    last.view.domain==middle.view.domain
+                    candidates[k].cost[2]==0 ||
+                    !compatible(i,k) ||
+                    !compatible(j,k)
                 ) {
                     continue;
                 }
@@ -593,9 +899,9 @@ inline std::optional<Plan> choose(
                     primary{i,j,k};
 
                 const auto primary_cost=
-                    first.cost[0]+
-                    middle.cost[1]+
-                    last.cost[2];
+                    candidates[i].cost[0]+
+                    candidates[j].cost[1]+
+                    candidates[k].cost[2];
 
                 if (
                     primary_cost>request.max_step_us ||
@@ -607,110 +913,45 @@ inline std::optional<Plan> choose(
                     continue;
                 }
 
-                const auto replaced_cost=
-                    candidates[
-                        primary[spare_stage]
-                    ].cost[spare_stage];
+                if (!request.require_standby) {
 
-                for (const auto spare_index:spares) {
+                    (void)consider(
+                        {i,j,k,0},primary_cost,0
+                    );
 
-                    const auto& spare=
-                        candidates[spare_index];
+                    continue;
+                }
 
-                    const auto replacement_cost=
-                        primary_cost-replaced_cost+
-                        spare.cost[spare_stage];
+                for (const auto spare:spares) {
 
-                    // Spares are sorted by cost. Later
-                    // entries cannot improve this bound.
-                    if (
-                        replacement_cost>request.max_step_us
-                    ) {
+                    const auto replacement=
+                        primary_cost-
+                        candidates[
+                            primary[spare_stage]
+                        ].cost[spare_stage]+
+                        candidates[spare].cost[spare_stage];
+
+                    if (replacement>request.max_step_us) {
                         break;
                     }
 
                     if (
-                        spare.view.domain==
-                            first.view.domain ||
-                        spare.view.domain==
-                            middle.view.domain ||
-                        spare.view.domain==
-                            last.view.domain
+                        !compatible(i,spare) ||
+                        !compatible(j,spare) ||
+                        !compatible(k,spare)
                     ) {
                         continue;
                     }
 
-                    const std::array<fl::Id,slot_count> ids{
-                        first.view.device,
-                        middle.view.device,
-                        last.view.device,
-                        spare.view.device
-                    };
-
-                    const bool better=
-                        !best ||
-                        primary_cost<
-                            best->estimated_step_us ||
-                        (
-                            primary_cost==
-                                best->estimated_step_us &&
-                            (
-                                replacement_cost<
-                                    best->estimated_replacement_step_us ||
-                                (
-                                    replacement_cost==
-                                        best->estimated_replacement_step_us &&
-                                    ids<best_ids
-                                )
-                            )
-                        );
-
-                    if (better) {
-
-                        Plan plan{};
-
-                        plan.model=request.model;
-
-                        plan.protected_stage=spare_stage;
-
-                        plan.planned_at=now;
-
-                        plan.valid_through=std::min({
-                            first.valid_through,
-                            middle.valid_through,
-                            last.valid_through,
-                            spare.valid_through
-                        });
-
-                        plan.estimated_step_us=primary_cost;
-
-                        plan.estimated_replacement_step_us=
-                            replacement_cost;
-
-                        for (std::size_t stage=0;
-                             stage<stage_count;++stage) {
-
-                            plan.slots[stage]=make_slot(
-                                primary[stage],
-                                stage,
-                                fl::Allocation::active
-                            );
-                        }
-
-                        plan.slots[3]=make_slot(
-                            spare_index,
-                            spare_stage,
-                            fl::Allocation::standby
-                        );
-
-                        best=plan;
-
-                        best_ids=ids;
+                    if (
+                        consider(
+                            {i,j,k,spare},
+                            primary_cost,
+                            replacement
+                        )
+                    ) {
+                        break;
                     }
-
-                    // For this primary triple, the first
-                    // compatible spare is optimal.
-                    break;
                 }
             }
         }
@@ -731,7 +972,25 @@ inline std::optional<std::vector<fl::Reservation>> admit(
     if (
         now<plan.planned_at ||
         now>plan.valid_through ||
-        plan.protected_stage>=stage_count ||
+        (
+            plan.count!=stage_count &&
+            plan.count!=slot_count
+        ) ||
+        (
+            plan.count==slot_count &&
+            plan.protected_stage>=stage_count
+        ) ||
+        (
+            plan.count==stage_count &&
+            (
+                plan.protected_stage!=stage_count ||
+                plan.estimated_replacement_step_us!=0
+            )
+        ) ||
+        (
+            plan.domain_mode!=DomainMode::distinct &&
+            plan.domain_mode!=DomainMode::private_shared
+        ) ||
         plan.model==bp::ModelDigest{}
     ) {
         return std::nullopt;
@@ -745,7 +1004,7 @@ inline std::optional<std::vector<fl::Reservation>> admit(
 
     std::array<fl::Allocation,slot_count> roles{};
 
-    for (std::size_t i=0;i<slot_count;++i) {
+    for (std::size_t i=0;i<plan.count;++i) {
 
         const auto& slot=plan.slots[i];
 
@@ -771,8 +1030,28 @@ inline std::optional<std::vector<fl::Reservation>> admit(
         roles[i]=slot.allocation;
     }
 
+    const auto selected=
+        std::span(connections).first(plan.count);
+
+    const auto observed=
+        std::span(sequences).first(plan.count);
+
+    const auto resources=
+        std::span(needs).first(plan.count);
+
+    const auto allocations=
+        std::span(roles).first(plan.count);
+
+    if (plan.domain_mode==DomainMode::private_shared) {
+
+        return registry.reserve_group(
+            selected,resources,now,
+            allocations,observed
+        );
+    }
+
     return registry.reserve_distinct(
-        connections,sequences,needs,roles,now
+        selected,observed,resources,allocations,now
     );
 }
 

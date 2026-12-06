@@ -208,3 +208,44 @@ execution on the same connection epochs after calibration.
 Live planner-controlled placement, persistent profile
 management, geographically distributed execution and
 physical-device acceptance remain separate pending gates.
+
+## Measured profile admission
+
+The controller retains live authenticated link observations
+and per-partition acknowledged calibration observations.
+
+The measured planner requires compatible model identity,
+connection epoch, resource and frame requirements, independent
+observation freshness and matching consent-policy revision.
+
+Changes to physical capability, consent, enable or drain
+policy invalidate previous measurements. Restoring a policy
+does not revive an obsolete profile.
+
+Admission additionally fences the exact heartbeat sequence
+observed by the plan. A changed heartbeat requires replanning.
+
+The measured stage estimate is the maximum of the acknowledged
+service maximum and the current application-network estimate.
+
+This avoids adding another complete network-service cost
+to a calibration observation that already includes transport.
+It is a ranking heuristic, not a guaranteed latency bound.
+
+Strict distinct-domain placement remains the default.
+Shared-domain placement is explicitly selected only by the
+private integration supervisor.
+
+Three-primary execution is an explicit reduced-redundancy
+policy. It cannot satisfy a protected request and makes no
+prepared replacement guarantee.
+
+The private controller assigns actual loaded partitions
+from admitted measured roles, including alternative workers.
+Prepared replacement follows the assigned logical role,
+not a predetermined physical worker identity.
+
+Profiles are volatile and scoped to authenticated epochs.
+Durable restart fencing, secure persistent profile storage,
+dishonest-worker detection, geographic measurements and
+physical-device acceptance remain separate engineering gates.

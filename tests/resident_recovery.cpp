@@ -402,6 +402,44 @@ int main(int argc,char** argv) {
                 ? static_cast<std::size_t>(scenario.back()-'0')
                 : 1;
 
+        const auto* placement_setting=
+            std::getenv("BK_PRIVATE_PLACEMENT_TEST");
+
+        const std::string placement_mode=
+            placement_setting
+                ? placement_setting
+                : "none";
+
+        fr::check(
+            placement_mode=="none" ||
+            placement_mode=="protected" ||
+            placement_mode=="three" ||
+            placement_mode=="alternative" ||
+            placement_mode=="stale",
+            "Invalid private placement scenario"
+        );
+
+        const bool measured_placement=
+            placement_mode!="none";
+
+        const std::size_t worker_count=
+            placement_mode=="three" ? 3 : 4;
+
+        fr::check(
+            !measured_placement ||
+            (
+                !chat_mode &&
+                (
+                    scenario=="normal" ||
+                    (
+                        placement_mode=="protected" &&
+                        scenario=="replace-1"
+                    )
+                )
+            ),
+            "Unsupported measured execution scenario"
+        );
+
         const auto pin=rt::hex<32>(cfg.model);
 
         rt::signal_policy();
@@ -501,7 +539,7 @@ int main(int argc,char** argv) {
 
         std::array<fl::Connection,4> connections{};
 
-        for (std::size_t i=0;i<4;++i) {
+        for (std::size_t i=0;i<worker_count;++i) {
 
             auto& remote=remotes[i];
 
@@ -564,9 +602,49 @@ int main(int argc,char** argv) {
         const bool measuring=
             measurement_mode!="none";
 
+        std::array<pl::Profile,4> profiles{};
+
+        constexpr auto control_bytes=
+            static_cast<std::uint64_t>(
+                rw::Record{}.size()
+            );
+
+        constexpr auto header_bytes=
+            static_cast<std::uint64_t>(
+                bp::header_bytes
+            );
+
+        constexpr auto token_bytes=
+            header_bytes+
+            sizeof(std::uint32_t)+control_bytes;
+
+        constexpr auto activation_bytes=
+            header_bytes+576*sizeof(float)+control_bytes;
+
+        constexpr auto logits_bytes=
+            header_bytes+49152*sizeof(float)+control_bytes;
+
+        const std::array<pl::StageNeed,3> measured_needs{{
+            {needs[0],token_bytes,activation_bytes},
+            {needs[1],activation_bytes,activation_bytes},
+            {needs[2],activation_bytes,logits_bytes}
+        }};
+
+        std::array<std::size_t,4> physical_worker{
+            0,1,2,3
+        };
+
         if (measuring) {
 
-            for (std::size_t worker=0;worker<4;++worker) {
+            for (
+                std::size_t worker=0;
+                worker<worker_count;
+                ++worker
+            ) {
+
+                const auto revision=fr::view(
+                    registry,connections[worker].device
+                ).policy_revision;
 
                 std::array<pl::Probe,5> samples{};
 
@@ -614,8 +692,20 @@ int main(int argc,char** argv) {
                 profile.measured_at=fr::tick();
                 profile.link=*link;
 
-                // No fabricated compute benchmark.
-                // Per-stage compute fields remain unset.
+                const auto view=fr::view(
+                    registry,connections[worker].device
+                );
+
+                fr::check(
+                    view.policy_revision==revision &&
+                    view.fresh &&
+                    view.state==fl::State::idle,
+                    "Link measurement policy changed"
+                );
+
+                profile.policy_revision=revision;
+
+                profiles[worker]=profile;
                 std::cout
                     << "LINK_SUMMARY worker=" << worker
                     << " epoch=" << profile.owner.epoch
@@ -637,7 +727,7 @@ int main(int argc,char** argv) {
             );
 
             fr::check(
-                before.fresh_connections==4 &&
+                before.fresh_connections==worker_count &&
                 before.schedulable_domains==1 &&
                 before.outstanding_reservations==0,
                 "Incorrect measurement capacity accounting"
@@ -762,6 +852,15 @@ int main(int argc,char** argv) {
             calibration_mode=="replay" ||
             calibration_mode=="withdraw",
             "Invalid private calibration scenario"
+        );
+
+        fr::check(
+            !measured_placement ||
+            (
+                calibration_mode=="measure" &&
+                measurement_mode=="measure"
+            ),
+            "Measured placement requires actual calibration"
         );
 
         if (calibration_mode!="none") {
@@ -1193,11 +1292,36 @@ int main(int argc,char** argv) {
                     "Calibration reservation release failed"
                 );
 
+                const auto measured_at=fr::tick();
+
+                if (measured_placement) {
+
+                    const auto view=registry.device(
+                        connections[worker].device,
+                        measured_at
+                    );
+
+                    fr::check(
+                        view &&
+                        pl::record_calibration(
+                            profiles[worker],
+                            *view,
+                            stage,
+                            {
+                                measured_needs[stage],
+                                measured_at,
+                                service_samples
+                            }
+                        ),
+                        "Cannot retain compatible calibration profile"
+                    );
+                }
+
                 std::cout
                     << "CALIBRATION_ROUND worker=" << worker
                     << " stage=" << stage
                     << " epoch=" << connections[worker].epoch
-                    << " measured_at=" << fr::tick()
+                    << " measured_at=" << measured_at
                     << " service_p95_us="
                     << *std::max_element(
                         service_samples.begin(),
@@ -1214,7 +1338,9 @@ int main(int argc,char** argv) {
             round(2,2);
 
             // Same partition, same input, different worker.
-            round(3,spare_stage);
+            if (worker_count==4) {
+                round(3,spare_stage);
+            }
 
             // Demonstrate a second compatible partition
             // on an already calibrated authenticated epoch.
@@ -1274,7 +1400,7 @@ int main(int argc,char** argv) {
                 calibration_buffers.snapshot().used_bytes==0 &&
                 final.outstanding_reservations==0 &&
                 final.reserved==fl::Resources{} &&
-                final.fresh_connections==4 &&
+                final.fresh_connections==worker_count &&
                 final.schedulable_domains==1,
                 "Pre-admission calibration cleanup incomplete"
             );
@@ -1285,9 +1411,324 @@ int main(int argc,char** argv) {
                 << "CALIBRATION_PRE_ADMISSION: PASSED\n";
         }
 
-        const auto group=registry.reserve_group(
-            connections,reservations_needed,fr::tick(),roles
-        );
+        std::size_t selected_count=4;
+
+        std::optional<std::vector<fl::Reservation>> group;
+
+        if (!measured_placement) {
+
+            group=registry.reserve_group(
+                connections,reservations_needed,
+                fr::tick(),roles
+            );
+
+        } else {
+
+            pulse_all();
+
+            pl::Request request{};
+
+            request.model=pin;
+            request.stages=measured_needs;
+            request.protected_stage=spare_stage;
+
+            request.basis=
+                pl::CostBasis::acknowledged_service;
+
+            request.domain_mode=
+                pl::DomainMode::private_shared;
+
+            request.require_standby=
+                placement_mode=="protected" ||
+                placement_mode=="stale";
+
+            // Explicit private test-policy limits.
+            // These are not production latency objectives.
+            request.max_age_seconds=60;
+            request.max_step_us=5000000;
+
+            if (placement_mode=="alternative") {
+
+                policy(
+                    cfg,1,false,
+                    needs[1].memory_bytes
+                );
+
+                pulse_all();
+
+                const auto withdrawn=fr::view(
+                    registry,connections[1].device
+                );
+
+                fr::check(
+                    withdrawn.fresh &&
+                    !withdrawn.offer.enabled &&
+                    withdrawn.policy_revision!=
+                        profiles[1].policy_revision,
+                    "Live consent revision did not change"
+                );
+
+                std::cout
+                    << "LIVE_CONSENT_REVISION_CHANGED: PASSED\n";
+            }
+
+            const auto pool=
+                std::span(profiles).first(worker_count);
+
+            auto strict=request;
+
+            strict.domain_mode=pl::DomainMode::distinct;
+
+            fr::check(
+                !pl::choose(
+                    registry,pool,strict,fr::tick()
+                ),
+                "Shared VPS workers counted as independent domains"
+            );
+
+            std::cout
+                << "LIVE_DISTINCT_DOMAIN_REJECTION: PASSED\n";
+
+            if (!request.require_standby) {
+
+                auto protected_request=request;
+                protected_request.require_standby=true;
+
+                fr::check(
+                    !pl::choose(
+                        registry,pool,
+                        protected_request,fr::tick()
+                    ),
+                    "Unavailable redundancy was implicitly accepted"
+                );
+
+                std::cout
+                    << "LIVE_NO_IMPLICIT_REDUNDANCY: PASSED\n";
+            }
+
+            const auto initial=pl::choose(
+                registry,pool,request,fr::tick()
+            );
+
+            fr::check(
+                initial.has_value(),
+                "No compatible measured plan"
+            );
+
+            if (placement_mode=="stale") {
+
+                // Allow real monotonic time to advance.
+                std::this_thread::sleep_for(3s);
+
+                pulse_all();
+
+                request.max_age_seconds=1;
+
+                fr::check(
+                    !pl::choose(
+                        registry,pool,request,fr::tick()
+                    ) &&
+                    registry.snapshot(fr::tick())
+                        .outstanding_reservations==0,
+                    "Expired live profiles admitted"
+                );
+
+                for (auto& remote:remotes) {
+
+                    if (!remote.peer) continue;
+
+                    remote.peer->finish();
+
+                    wait_child(*remote.child,0);
+
+                    remote.peer.reset();
+                }
+
+                const auto final=registry.snapshot(
+                    fr::tick()
+                );
+
+                fr::check(
+                    final.fresh_connections==0 &&
+                    final.reserved==fl::Resources{} &&
+                    final.outstanding_reservations==0,
+                    "Expired profile cleanup failed"
+                );
+
+                std::cout
+                    << "LIVE_STALE_PROFILE_REJECTION: PASSED\n"
+                    << "ALL_RECOVERY_RESERVATIONS_RELEASED: PASSED\n"
+                    << "ALL_RECOVERY_CHILDREN_REAPED: PASSED\n";
+
+                return 0;
+            }
+
+            // New real heartbeats invalidate the old plan
+            // without invalidating unchanged-policy profiles.
+            pulse_all();
+
+            fr::check(
+                !pl::admit(
+                    registry,*initial,fr::tick()
+                ) &&
+                registry.snapshot(fr::tick())
+                    .outstanding_reservations==0,
+                "Live obsolete plan admitted"
+            );
+
+            std::cout
+                << "LIVE_HEARTBEAT_PLAN_FENCING: PASSED\n";
+
+            const auto selected=pl::choose(
+                registry,pool,request,fr::tick()
+            );
+
+            fr::check(
+                selected.has_value(),
+                "Measured plan refresh failed"
+            );
+
+            group=pl::admit(
+                registry,*selected,fr::tick()
+            );
+
+            selected_count=selected->count;
+
+            fr::check(
+                group &&
+                group->size()==selected_count &&
+                selected_count==
+                    (request.require_standby ? 4U : 3U),
+                "Atomic measured admission failed"
+            );
+
+            std::array<Remote,4> routed{};
+
+            std::array<bool,4> used{};
+
+            for (
+                std::size_t n=0;
+                n<selected_count;
+                ++n
+            ) {
+
+                const auto& slot=selected->slots[n];
+
+                std::size_t worker=worker_count;
+
+                for (
+                    std::size_t i=0;
+                    i<worker_count;
+                    ++i
+                ) {
+
+                    if (connections[i]==slot.owner) {
+                        worker=i;
+                        break;
+                    }
+                }
+
+                fr::check(
+                    worker<worker_count &&
+                    !used[worker] &&
+                    (*group)[n].owner==slot.owner &&
+                    (*group)[n].resources==slot.resources &&
+                    (*group)[n].allocation==slot.allocation &&
+                    slot.domain==
+                        roster[0].enrollment.domain,
+                    "Measured route binding mismatch"
+                );
+
+                if (
+                    placement_mode=="alternative" &&
+                    slot.stage==1
+                ) {
+
+                    fr::check(
+                        worker==3,
+                        "Withdrawn primary was selected"
+                    );
+                }
+
+                const auto& observed=
+                    profiles[worker].calibration[slot.stage];
+
+                fr::check(
+                    observed.has_value(),
+                    "Selected route lacks calibration"
+                );
+
+                std::cout
+                    << "MEASURED_ROUTE slot=" << n
+                    << " worker=" << worker
+                    << " stage=" << slot.stage
+                    << " estimated_us=" << slot.estimated_us
+                    << " service_max_us="
+                    << *std::max_element(
+                        observed->service_us.begin(),
+                        observed->service_us.end()
+                    )
+                    << " input_bytes="
+                    << measured_needs[slot.stage].input_bytes
+                    << " output_bytes="
+                    << measured_needs[slot.stage].output_bytes
+                    << std::endl;
+
+                used[worker]=true;
+
+                physical_worker[n]=worker;
+
+                routed[n]=std::move(remotes[worker]);
+            }
+
+            // Every unselected worker is stopped before
+            // inference. It receives no resident model load.
+            for (
+                std::size_t i=0;
+                i<worker_count;
+                ++i
+            ) {
+
+                if (used[i]) continue;
+
+                fr::check(
+                    bool(remotes[i].peer),
+                    "Missing unselected worker"
+                );
+
+                remotes[i].peer->finish();
+
+                wait_child(*remotes[i].child,0);
+
+                remotes[i].peer.reset();
+
+                std::cout
+                    << "UNSELECTED_WORKER_REAPED worker="
+                    << i << std::endl;
+            }
+
+            // Logical controller slots now refer exclusively
+            // to actual workers selected by measured admission.
+            remotes=std::move(routed);
+
+            std::cout
+                << "MEASURED_PLAN count=" << selected_count
+                << " primary_us="
+                << selected->estimated_step_us
+                << " replacement_us="
+                << selected->estimated_replacement_step_us
+                << " physical_domains=1"
+                << std::endl;
+
+            std::cout
+                << "LIVE_MEASURED_ADMISSION: PASSED\n";
+
+            if (placement_mode=="alternative") {
+
+                std::cout
+                    << "LIVE_ALTERNATIVE_SELECTION: PASSED\n";
+            }
+        }
 
         if (insufficient) {
 
@@ -1319,7 +1760,7 @@ int main(int argc,char** argv) {
         }
 
         fr::check(
-            group && group->size()==4,
+            group && group->size()==selected_count,
             "Prepared standby group reservation failed"
         );
 
@@ -1328,13 +1769,25 @@ int main(int argc,char** argv) {
         const auto reserved=registry.snapshot(fr::tick());
 
         const auto expected_memory=
-            832*mib+needs[spare_stage].memory_bytes;
+            832*mib+
+            (
+                selected_count==4
+                    ? needs[spare_stage].memory_bytes
+                    : 0
+            );
 
         fr::check(
-            reserved.outstanding_reservations==4 &&
-            reserved.reserved==fl::Resources{expected_memory,4} &&
+            reserved.outstanding_reservations==selected_count &&
+            reserved.reserved==
+                fl::Resources{
+                    expected_memory,
+                    static_cast<std::uint64_t>(selected_count)
+                } &&
             reserved.schedulable==fl::Resources{} &&
-            reservations[3].allocation==fl::Allocation::standby,
+            (
+                selected_count==3 ||
+                reservations[3].allocation==fl::Allocation::standby
+            ),
             "Prepared standby resource accounting failed"
         );
 
@@ -1355,7 +1808,7 @@ int main(int argc,char** argv) {
             return reply;
         };
 
-        for (std::size_t i=0;i<4;++i) {
+        for (std::size_t i=0;i<selected_count;++i) {
 
             const auto stage=i==3 ? spare_stage : i;
 
@@ -1374,12 +1827,21 @@ int main(int argc,char** argv) {
             );
         }
 
-        std::cout
-            << "FOUR_RESIDENT_PARTITIONS_LOADED: PASSED\n"
-            << "PREPARED_STANDBY_READY stage=" << spare_stage
-            << " bytes=" << remotes[3].used
-            << " reserved=" << expected_memory
-            << std::endl;
+        if (selected_count==4) {
+
+            std::cout
+                << "FOUR_RESIDENT_PARTITIONS_LOADED: PASSED\n"
+                << "PREPARED_STANDBY_READY stage=" << spare_stage
+                << " bytes=" << remotes[3].used
+                << " reserved=" << expected_memory
+                << std::endl;
+
+        } else {
+
+            std::cout
+                << "THREE_RESIDENT_PARTITIONS_LOADED: PASSED\n"
+                << "EXPLICIT_NO_PREPARED_STANDBY: PASSED\n";
+        }
 
         std::array<std::size_t,3> route{0,1,2};
 
@@ -1498,7 +1960,8 @@ int main(int argc,char** argv) {
                     if (measuring) {
 
                         std::cout
-                            << "PARTITION_SERVICE worker=" << worker
+                            << "PARTITION_SERVICE worker="
+                            << physical_worker[worker]
                             << " stage=" << stage
                             << " serial=" << command.serial
                             << " position=" << command.argument
@@ -1526,6 +1989,7 @@ int main(int argc,char** argv) {
         const auto recover=[&](std::size_t stage) {
 
             fr::check(
+                selected_count==4 &&
                 !promoted &&
                 stage<3 &&
                 stage==spare_stage &&
@@ -2214,7 +2678,7 @@ int main(int argc,char** argv) {
         for (const auto& remote:remotes) {
 
             fr::check(
-                remote.child && !remote.child->running(),
+                !remote.child || !remote.child->running(),
                 "Unreaped recovery worker"
             );
         }
@@ -2227,7 +2691,7 @@ int main(int argc,char** argv) {
             << a.committed+b.committed+c.committed
             << std::endl;
 
-        if (!promoted) {
+        if (!promoted && selected_count==4) {
 
             std::cout
                 << "UNUSED_PRELOADED_STANDBY_RELEASED: PASSED\n";

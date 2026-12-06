@@ -1023,3 +1023,25 @@ if(BUILD_TESTING)
     )
 
 endif()
+
+if(BUILD_TESTING)
+
+    add_executable(
+        brainkoala_measured_placement_tests
+        tests/measured_placement_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_measured_placement_tests PRIVATE
+        brainkoala_protocol
+        Threads::Threads
+    )
+
+    bk_strict_warnings(brainkoala_measured_placement_tests)
+
+    add_test(
+        NAME distributed.measured-placement
+        COMMAND brainkoala_measured_placement_tests
+    )
+
+endif()
