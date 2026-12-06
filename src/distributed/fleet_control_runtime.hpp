@@ -251,6 +251,8 @@ enum class PulseResult {
 
 // Single-owner controller connection. All calls to the
 // registry and monotonic clock are serialized.
+class BoundDispatch;
+
 class Peer final {
 
 public:
@@ -490,6 +492,12 @@ public:
     }
 
 private:
+
+    friend class BoundDispatch;
+
+    // One dispatcher for the authenticated connection.
+    // Destroying it cannot reset connection ownership.
+    bool bound_claimed_=false;
 
     fl::Registry& registry_;
     fl::Connection connection_;

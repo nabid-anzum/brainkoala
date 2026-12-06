@@ -76,7 +76,8 @@ public:
         tr::TlsChannel& channel,
         const rw::Record& raw,
         tr::Deadline deadline,
-        std::uint64_t* calibration_local=nullptr
+        std::uint64_t* calibration_local=nullptr,
+        bool bound_reply=false
     ) {
 
         if (calibration_local) {
@@ -378,7 +379,7 @@ public:
 
         reply.used=used();
 
-        if (!calibration_local) {
+        if (!calibration_local && !bound_reply) {
 
             channel.write_wire(
                 rw::encode_reply(command,reply),

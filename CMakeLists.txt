@@ -1218,3 +1218,25 @@ if(TARGET brainkoala_execution_store AND BUILD_TESTING)
     )
 
 endif()
+
+
+
+# Linux-only private durable resident acceptance.
+if(TARGET brainkoala_execution_store AND BUILD_TESTING)
+
+    add_executable(
+        bk_bound_resident_tests
+        tests/bound_resident.cpp
+    )
+
+    target_link_libraries(
+        bk_bound_resident_tests PRIVATE
+        brainkoala_execution_store
+        brainkoala_transport
+        OpenSSL::Crypto
+        Threads::Threads
+    )
+
+    bk_strict_warnings(bk_bound_resident_tests)
+
+endif()

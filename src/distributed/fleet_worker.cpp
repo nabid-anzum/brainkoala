@@ -1,6 +1,7 @@
 #include "fleet_control_runtime.hpp"
 #ifdef BRAINKOALA_RESIDENT_WORKER
 #include "resident_runtime.hpp"
+#include "brainkoala/distributed/bound_resident_wire.hpp"
 #include "link_probe_runtime.hpp"
 #include "brainkoala/distributed/calibration_wire.hpp"
 #endif
@@ -149,6 +150,19 @@ int main(int argc,char** argv) {
         std::unique_ptr<rrt::Executor> calibrator;
 
         bool resident_started=false;
+
+        namespace bw=
+            brainkoala::distributed::bound_resident_wire;
+
+        std::optional<bw::Guard> bound_guard;
+
+        if (incarnation>0) {
+
+            bound_guard.emplace(
+                fl::Connection{device,epoch},
+                incarnation,model
+            );
+        }
 #endif
 
         for (;;) {
@@ -164,6 +178,73 @@ int main(int argc,char** argv) {
 
             namespace lpr=
                 brainkoala::distributed::link_probe_runtime;
+
+            if (bw::is_prefix(raw)) {
+
+                fr::check(
+                    bound_guard.has_value() &&
+                    !calibrator &&
+                    !calibration_state.active(),
+                    "Bound resident traffic requires durable control"
+                );
+
+                const auto deadline=std::min(
+                    expiry,tr::Clock::now()+8s
+                );
+
+                bw::Packet packet{};
+                packet.prefix=raw;
+
+                channel.read_wire_exact(
+                    packet.resident,deadline
+                );
+
+                const auto envelope=bw::decode(packet);
+
+                bound_guard->verify(envelope);
+
+                resident_started=true;
+
+                const auto reply=executor.process(
+                    channel,packet.resident,deadline,
+                    nullptr,true
+                );
+
+                bound_guard->complete(
+                    envelope,reply
+                );
+
+                const auto response=bw::encode_reply(
+                    envelope,reply
+                );
+
+                channel.write_wire(
+                    response.prefix,deadline
+                );
+
+                channel.write_wire(
+                    response.resident,deadline
+                );
+
+                std::cout
+                    << "BOUND_RESIDENT_ACK incarnation="
+                    << envelope.incarnation
+                    << " epoch=" << epoch
+                    << " reservation="
+                    << envelope.reservation.serial
+                    << " stage=" << envelope.stage
+                    << " sequence="
+                    << envelope.command.sequence
+                    << " operation="
+                    << static_cast<unsigned>(
+                        envelope.command.kind
+                    )
+                    << " position="
+                    << bound_guard->position()
+                    << std::endl;
+
+                continue;
+            }
 
             if (cw::is_record(raw)) {
 
