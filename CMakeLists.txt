@@ -801,3 +801,12 @@ if(BRAINKOALA_ENABLE_TLS)
     endif()
 
 endif()
+
+if(BUILD_TESTING)
+
+    add_test(
+        NAME distributed.resident-partition
+        COMMAND brainkoala_model_loader_tests resident
+    )
+
+endif()

@@ -1,4 +1,5 @@
 #include "brainkoala/core/model_loader.hpp"
+#include "brainkoala/distributed/resident_partition.hpp"
 
 #include <json.hpp>
 
@@ -708,6 +709,543 @@ void test_real(
     std::cout << "Real partition memory cleanup: PASSED\n";
 }
 
+
+namespace rp=brainkoala::distributed::resident;
+namespace bp=brainkoala::protocol;
+
+bp::Binding resident_binding(
+    const bp::ModelDigest& digest,
+    unsigned identity
+) {
+
+    bp::Binding result{};
+
+    result.request[0]=static_cast<std::byte>(identity);
+
+    result.session[0]=
+        static_cast<std::byte>(identity+100U);
+
+    result.epoch=1;
+    result.sequence=0;
+    result.model=digest;
+
+    return result;
+}
+
+void test_resident() {
+
+    const Fixture f("resident");
+
+    f.write_config(config_json().dump());
+    write_weights(f,true);
+
+    const auto config=read_llama_config(f.config);
+
+    SafeTensorsReader reader(f.weights);
+
+    bp::ModelDigest pin{};
+    pin[0]=std::byte{1};
+
+    rp::Partition model(
+        reader,config.model,0,3,131072,pin,1
+    );
+
+    const auto baseline=model.resident_bytes();
+
+    require(
+        baseline>0 &&
+        model.memory().used_bytes==baseline,
+        "Resident weight accounting failed"
+    );
+
+    const auto a=resident_binding(pin,1);
+    const auto b=resident_binding(pin,2);
+
+    auto invalid=a;
+    invalid.epoch=2;
+
+    require(
+        !model.open(invalid,8),
+        "Obsolete connection accepted"
+    );
+
+    invalid=a;
+    invalid.model[0]=std::byte{2};
+
+    require(
+        !model.open(invalid,8),
+        "Incorrect model revision accepted"
+    );
+
+    invalid=a;
+    invalid.sequence=1;
+
+    require(
+        !model.open(invalid,8),
+        "Nonzero initial sequence accepted"
+    );
+
+    require(
+        !model.open(a,0) &&
+        !model.open(a,9) &&
+        model.memory().used_bytes==baseline,
+        "Invalid capacity allocated session memory"
+    );
+
+    const auto first=model.open(a,8);
+
+    require(first.has_value(),"First session failed");
+
+    require(!model.open(a,8),"Duplicate session accepted");
+
+    invalid=b;
+    invalid.request=a.request;
+
+    require(
+        !model.open(invalid,8),
+        "Duplicate request accepted"
+    );
+
+    invalid=b;
+    invalid.session=a.session;
+
+    require(
+        !model.open(invalid,8),
+        "Duplicate session identity accepted"
+    );
+
+    const auto second=model.open(b,8);
+
+    require(
+        second.has_value() &&
+        model.active_sessions()==2,
+        "Second session failed"
+    );
+
+    require(
+        !model.open(resident_binding(pin,3),8),
+        "Session slot limit exceeded"
+    );
+
+    require(!model.unload(),"Active model was unloaded");
+
+    const std::array<std::uint32_t,1> token{2};
+
+    expect_exception<std::invalid_argument>([&] {
+
+        (void)model.forward_tokens(*first,1,token);
+
+    });
+
+    require(
+        model.position(*first)==0 &&
+        model.position(*second)==0,
+        "Invalid position changed session state"
+    );
+
+    {
+        const auto output=model.forward_tokens(
+            *first,0,token
+        );
+
+        require(
+            output.values().size()==5 &&
+            model.position(*first)==1 &&
+            model.position(*second)==0,
+            "Independent session position failed"
+        );
+
+        require(
+            model.close(*first) &&
+            model.close(*second),
+            "Session cleanup failed"
+        );
+
+        require(
+            !model.unload(),
+            "Model unloaded with an outstanding output"
+        );
+    }
+
+    require(
+        model.memory().used_bytes==baseline,
+        "Session cleanup leaked payload memory"
+    );
+
+    const auto replacement=model.open(a,8);
+
+    require(
+        replacement.has_value() &&
+        replacement->serial>first->serial &&
+        model.position(*replacement)==0,
+        "New session ticket was not fenced"
+    );
+
+    require(
+        !model.close(*first),
+        "Stale close affected replacement session"
+    );
+
+    expect_exception<std::invalid_argument>([&] {
+
+        (void)model.position(*first);
+
+    });
+
+    require(
+        model.close(*replacement) &&
+        model.memory().used_bytes==baseline &&
+        model.unload() &&
+        !model.loaded() &&
+        model.memory().used_bytes==0,
+        "Complete resident model cleanup failed"
+    );
+
+    require(
+        !model.open(a,8),
+        "Unloaded model accepted another session"
+    );
+
+    std::cout
+        << "RESIDENT PORTABLE ACCEPTANCE: PASSED\n";
+}
+
+bp::ModelDigest resident_digest(std::string_view hex) {
+
+    require(hex.size()==64,"Invalid model digest length");
+
+    const auto digit=[](char value)->unsigned {
+
+        if (value>='0' && value<='9') {
+            return static_cast<unsigned>(value-'0');
+        }
+
+        if (value>='a' && value<='f') {
+            return static_cast<unsigned>(value-'a'+10);
+        }
+
+        throw std::invalid_argument("Invalid model digest");
+    };
+
+    bp::ModelDigest result{};
+
+    for (std::size_t i=0;i<result.size();++i) {
+
+        result[i]=static_cast<std::byte>(
+            digit(hex[2*i])*16U+digit(hex[2*i+1])
+        );
+    }
+
+    return result;
+}
+
+void test_resident_real(
+    const char* config_path,
+    const char* weights_path,
+    const char* output_path,
+    const char* digest
+) {
+
+    require(
+        std::endian::native==std::endian::little &&
+        sizeof(float)==4,
+        "Real reference export requires little-endian FP32"
+    );
+
+    const auto pin=resident_digest(digest);
+
+    const auto config=read_llama_config(config_path);
+
+    require(
+        config.model.layer_count==30 &&
+        config.model.decoder.hidden_size==576 &&
+        config.model.vocabulary_size==49152,
+        "Unexpected real model configuration"
+    );
+
+    const std::array<std::size_t,3> limits{
+        320ULL*1024*1024,
+        192ULL*1024*1024,
+        320ULL*1024*1024
+    };
+
+    const std::array<std::size_t,3> expected_weights{
+        254850048,141603840,254852352
+    };
+
+    std::array<std::unique_ptr<rp::Partition>,3> models;
+
+    {
+
+        SafeTensorsReader reader(weights_path);
+
+        validate_llama_inventory(reader,config.model);
+
+        for (std::size_t i=0;i<models.size();++i) {
+
+            models[i]=std::make_unique<rp::Partition>(
+                reader,config.model,
+                i*10,10,limits[i],pin,1
+            );
+
+            require(
+                models[i]->resident_bytes()==expected_weights[i],
+                "Unexpected retained partition weight bytes"
+            );
+
+            std::cout
+                << "RESIDENT_LOAD stage=" << i
+                << " bytes=" << models[i]->resident_bytes()
+                << std::endl;
+        }
+
+    } // Close weight-file reader before session execution.
+
+    using Tickets=std::array<rp::Ticket,3>;
+
+    const auto open=[&](unsigned identity) {
+
+        Tickets tickets{};
+
+        for (std::size_t i=0;i<models.size();++i) {
+
+            const auto ticket=models[i]->open(
+                resident_binding(pin,identity),128
+            );
+
+            require(
+                ticket.has_value(),
+                "Real resident session open failed"
+            );
+
+            tickets[i]=*ticket;
+
+            require(
+                models[i]->position(tickets[i])==0,
+                "New session did not start at zero"
+            );
+        }
+
+        return tickets;
+    };
+
+    const auto usage=[&] {
+
+        std::array<std::size_t,3> bytes{};
+
+        for (std::size_t i=0;i<models.size();++i) {
+            bytes[i]=models[i]->memory().used_bytes;
+        }
+
+        return bytes;
+    };
+
+    const auto close=[&](const Tickets& tickets) {
+
+        for (std::size_t i=0;i<models.size();++i) {
+
+            require(
+                models[i]->close(tickets[i]),
+                "Real resident session close failed"
+            );
+        }
+    };
+
+    const auto position=[&](
+        const Tickets& tickets,std::size_t expected
+    ) {
+
+        for (std::size_t i=0;i<models.size();++i) {
+
+            require(
+                models[i]->position(tickets[i])==expected,
+                "Real partition session position mismatch"
+            );
+        }
+    };
+
+    const auto execute=[&](
+        const Tickets& tickets,
+        std::size_t pos,
+        std::uint32_t id,
+        std::ofstream& output
+    ) {
+
+        const std::array<std::uint32_t,1> token{id};
+
+        const auto x=models[0]->forward_tokens(
+            tickets[0],pos,token
+        );
+
+        const auto y=models[1]->forward_hidden(
+            tickets[1],pos,x
+        );
+
+        const auto z=models[2]->forward_hidden(
+            tickets[2],pos,y
+        );
+
+        require(
+            z.values().size()==49152,
+            "Unexpected resident output size"
+        );
+
+        output.write(
+            reinterpret_cast<const char*>(z.values().data()),
+            static_cast<std::streamsize>(
+                z.values().size()*sizeof(float)
+            )
+        );
+
+        require(bool(output),"Real output write failed");
+
+        position(tickets,pos+1);
+    };
+
+    const std::filesystem::path out(output_path);
+
+    std::ofstream a_file(
+        out/"a.f32",std::ios::binary
+    );
+
+    std::ofstream b_file(
+        out/"b.f32",std::ios::binary
+    );
+
+    std::ofstream c_file(
+        out/"c.f32",std::ios::binary
+    );
+
+    require(
+        bool(a_file) && bool(b_file) && bool(c_file),
+        "Cannot open real numerical results"
+    );
+
+    const std::array<std::uint32_t,8> a_tokens{
+        1,42,42,123,49151,7,198,123
+    };
+
+    const std::array<std::uint32_t,3> b_tokens{
+        1,42,123
+    };
+
+    const auto a=open(1);
+    const auto a_only=usage();
+
+    const auto b=open(2);
+    const auto both=usage();
+
+    for (std::size_t i=0;i<models.size();++i) {
+
+        require(
+            both[i]>a_only[i] &&
+            a_only[i]>expected_weights[i] &&
+            models[i]->active_sessions()==2,
+            "Independent KV allocations not observed"
+        );
+    }
+
+    for (std::size_t i=0;i<b_tokens.size();++i) {
+
+        execute(a,i,a_tokens[i],a_file);
+
+        position(b,i);
+
+        execute(b,i,b_tokens[i],b_file);
+
+        position(a,i+1);
+    }
+
+    close(b);
+
+    require(
+        usage()==a_only,
+        "Closing B changed A or leaked B cache memory"
+    );
+
+    position(a,b_tokens.size());
+
+    for (
+        std::size_t i=b_tokens.size();
+        i<a_tokens.size();
+        ++i
+    ) {
+
+        execute(a,i,a_tokens[i],a_file);
+    }
+
+    close(a);
+
+    require(
+        usage()==expected_weights,
+        "First two sessions leaked payload memory"
+    );
+
+    std::cout
+        << "INTERLEAVED_REAL_SESSIONS: PASSED\n"
+        << "SESSION_RELEASE_RETAINS_WEIGHTS: PASSED\n";
+
+    // Deliberately reuse A's logical binding to verify
+    // the local serial fences the old execution ticket.
+    const auto c=open(1);
+
+    for (std::size_t i=0;i<models.size();++i) {
+
+        require(
+            c[i].serial>a[i].serial &&
+            !models[i]->close(a[i]),
+            "Obsolete session cleanup accepted"
+        );
+    }
+
+    for (std::size_t i=0;i<a_tokens.size();++i) {
+
+        execute(c,i,a_tokens[i],c_file);
+    }
+
+    close(c);
+
+    require(
+        usage()==expected_weights,
+        "Repeated session leaked payload memory"
+    );
+
+    a_file.close();
+    b_file.close();
+    c_file.close();
+
+    require(
+        bool(a_file) && bool(b_file) && bool(c_file),
+        "Numerical output close failed"
+    );
+
+    std::cout
+        << "REPEATED_SESSION_WITHOUT_RELOAD: PASSED\n"
+        << "OBSOLETE_SESSION_TICKETS: REJECTED\n";
+
+    for (std::size_t i=0;i<models.size();++i) {
+
+        const auto peak=models[i]->memory().peak_bytes;
+
+        require(
+            models[i]->active_sessions()==0 &&
+            peak<=limits[i] &&
+            models[i]->unload() &&
+            models[i]->memory().used_bytes==0,
+            "Real resident model unload failed"
+        );
+
+        std::cout
+            << "RESIDENT_UNLOAD stage=" << i
+            << " peak=" << peak
+            << " bytes=0\n";
+    }
+
+    std::cout
+        << "REAL_RESIDENT_ACCEPTANCE: PASSED\n";
+}
+
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -716,7 +1254,24 @@ int main(int argc, char** argv) {
 
         const std::string_view name(argv[1]);
 
-        if (name == "real") {
+        if (name == "resident-real") {
+
+            require(
+                argc == 6,
+                "Expected config, weights, output and model digest"
+            );
+
+            test_resident_real(
+                argv[2],argv[3],argv[4],argv[5]
+            );
+
+        } else if (name == "resident") {
+
+            require(argc == 2,"Unexpected resident arguments");
+
+            test_resident();
+
+        } else if (name == "real") {
             require(argc == 4,"Expected config and model paths");
             test_real(argv[2],argv[3]);
         } else {
