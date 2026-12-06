@@ -872,3 +872,43 @@ if(BRAINKOALA_ENABLE_TLS)
     endif()
 
 endif()
+
+if(BUILD_TESTING)
+
+    add_executable(
+        brainkoala_resident_replay_tests
+        tests/resident_replay_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_resident_replay_tests PRIVATE
+        brainkoala_protocol
+        Threads::Threads
+    )
+
+    bk_strict_warnings(brainkoala_resident_replay_tests)
+
+    add_test(
+        NAME distributed.resident-replay
+        COMMAND brainkoala_resident_replay_tests
+    )
+
+endif()
+
+if(BRAINKOALA_ENABLE_TLS AND BUILD_TESTING)
+
+    add_executable(
+        bk_resident_recovery_tests
+        tests/resident_recovery.cpp
+    )
+
+    target_link_libraries(
+        bk_resident_recovery_tests PRIVATE
+        brainkoala_transport
+        OpenSSL::Crypto
+        Threads::Threads
+    )
+
+    bk_strict_warnings(bk_resident_recovery_tests)
+
+endif()

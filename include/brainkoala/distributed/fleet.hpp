@@ -378,7 +378,8 @@ public:
     std::optional<std::vector<Reservation>> reserve_group(
         std::span<const Connection> connections,
         std::span<const Resources> needs,
-        Tick now
+        Tick now,
+        std::span<const Allocation> roles={}
     ) {
         const std::lock_guard lock(mutex_);
         advance(now);
@@ -389,6 +390,7 @@ public:
             count<2 ||
             count>maximum_devices ||
             needs.size()!=count ||
+            (!roles.empty() && roles.size()!=count) ||
             next_serial_>
                 std::numeric_limits<std::uint64_t>::max()-count
         ) {
@@ -401,6 +403,14 @@ public:
         Id domain{};
 
         for (std::size_t i=0;i<count;++i) {
+            if (
+                !roles.empty() &&
+                roles[i]!=Allocation::active &&
+                roles[i]!=Allocation::standby
+            ) {
+                return std::nullopt;
+            }
+
             auto* record=find(connections[i].device);
 
             if (
@@ -452,7 +462,7 @@ public:
                 connections[i],
                 next_serial_+i,
                 needs[i],
-                Allocation::active
+                roles.empty() ? Allocation::active : roles[i]
             });
         }
 
@@ -463,6 +473,44 @@ public:
         next_serial_+=count;
 
         return result;
+    }
+
+
+    // Promotion reuses an existing fully reserved allocation.
+    // The trusted controller must separately verify compatible
+    // resident model weights and live worker authorization.
+    // A new reservation serial fences the old standby ticket.
+    std::optional<Reservation> promote_standby(
+        const Reservation& standby,
+        Tick now
+    ) {
+        const std::lock_guard lock(mutex_);
+        advance(now);
+
+        auto* record=find(standby.owner.device);
+
+        if (
+            !matches(record,standby.owner) ||
+            !record->reservation ||
+            *record->reservation!=standby ||
+            standby.allocation!=Allocation::standby ||
+            state(*record,now)!=State::standby ||
+            next_serial_==
+                std::numeric_limits<std::uint64_t>::max()
+        ) {
+            return std::nullopt;
+        }
+
+        const Reservation active{
+            standby.owner,
+            next_serial_++,
+            standby.resources,
+            Allocation::active
+        };
+
+        record->reservation=active;
+
+        return active;
     }
 
     // Only the trusted execution supervisor may call this

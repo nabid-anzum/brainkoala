@@ -37,8 +37,14 @@ int main(int argc,char** argv) {
         const auto identity=rt::number(argv[1]);
         const auto port=rt::number(argv[2]);
 
+#ifdef BRAINKOALA_RESIDENT_WORKER
+        constexpr unsigned worker_limit=4;
+#else
+        constexpr unsigned worker_limit=3;
+#endif
+
         fr::check(
-            identity<3 && port>0 && port<=65535,
+            identity<worker_limit && port>0 && port<=65535,
             "Invalid private worker identity or port"
         );
 

@@ -1,0 +1,985 @@
+#include "brainkoala/distributed/resident_replay.hpp"
+#include <openssl/evp.h>
+
+#include "../src/distributed/fleet_control_runtime.hpp"
+#include "../src/distributed/private_supervisor.hpp"
+
+#include "brainkoala/distributed/resident_wire.hpp"
+
+#include <thread>
+#include <bit>
+
+namespace fr=brainkoala::distributed::fleet_runtime;
+namespace fl=brainkoala::distributed::fleet;
+namespace rw=brainkoala::distributed::resident_wire;
+namespace rt=brainkoala::distributed::runtime;
+namespace ps=brainkoala::distributed::private_supervisor;
+namespace tr=brainkoala::transport;
+namespace bp=brainkoala::protocol;
+namespace bc=brainkoala::core;
+namespace fs=std::filesystem;
+
+using namespace std::chrono_literals;
+
+constexpr std::uint64_t mib=1024ULL*1024ULL;
+
+constexpr std::array<std::uint64_t,3> weights{
+    254850048,141603840,254852352
+};
+
+constexpr std::array<fl::Resources,3> needs{{
+    {320*mib,1},{192*mib,1},{320*mib,1}
+}};
+
+struct Config final {
+    std::string worker;
+    fs::path fixture;
+    fs::path roster;
+    std::string model;
+    fs::path output;
+};
+
+bp::Identifier id(unsigned value) {
+    bp::Identifier result{};
+    result[0]=static_cast<std::byte>(value);
+    return result;
+}
+
+void wait_child(ps::Child& child,int expected) {
+
+    const auto deadline=tr::Clock::now()+5s;
+
+    while (
+        child.running() &&
+        tr::Clock::now()<deadline
+    ) {
+
+        child.poll();
+
+        if (child.running()) {
+            std::this_thread::sleep_for(20ms);
+        }
+    }
+
+    fr::check(
+        !child.running() && child.code()==expected,
+        "Unexpected resident worker exit"
+    );
+}
+
+void policy(
+    const Config& cfg,
+    std::size_t i,
+    bool enabled,
+    std::uint64_t memory
+) {
+
+    const auto path=cfg.fixture/
+        ("policy-"+std::to_string(i));
+
+    const auto temporary=path.string()+".new";
+
+    {
+        std::ofstream out(temporary);
+
+        out
+            << enabled << ' '
+            << memory/mib
+            << " 1 128 "
+            << cfg.model << '\n';
+
+        out.close();
+
+        fr::check(
+            bool(out),"Resident policy write failed"
+        );
+    }
+
+    fs::rename(temporary,path);
+}
+
+struct Session final {
+    bp::Identifier request{};
+    bp::Identifier session{};
+    std::array<std::uint64_t,3> serial{};
+};
+
+struct Remote final {
+
+    std::unique_ptr<ps::Child> child;
+    std::unique_ptr<fr::Peer> peer;
+    std::uint64_t sequence=0;
+    std::uint64_t used=0;
+
+    rw::Command command(
+        rw::Kind kind,
+        const bp::ModelDigest& pin
+    ) {
+
+        rw::Command result{};
+
+        result.kind=kind;
+        result.device=peer->connection().device;
+        result.epoch=peer->connection().epoch;
+        result.sequence=++sequence;
+        result.model=pin;
+
+        return result;
+    }
+
+    rw::Reply perform(
+        const rw::Command& command
+    ) {
+
+        const auto reply=peer->resident_operation(
+            [&](tr::TlsChannel& channel,tr::Deadline deadline) {
+
+                channel.write_wire(
+                    rw::encode(command),deadline
+                );
+
+                rw::Record response{};
+
+                channel.read_wire_exact(
+                    response,deadline
+                );
+
+                return rw::decode_reply(
+                    response,command
+                );
+            }
+        );
+
+        used=reply.used;
+
+        return reply;
+    }
+};
+
+namespace replay=brainkoala::distributed::resident_replay;
+
+bp::Binding logical_binding(
+    const Session& session,
+    const bp::ModelDigest& pin
+) {
+
+    bp::Binding result{};
+
+    result.request=session.request;
+    result.session=session.session;
+    result.model=pin;
+    result.epoch=1;
+    result.sequence=1;
+
+    return result;
+}
+
+struct Live final {
+
+    unsigned identity;
+
+    Session session;
+
+    std::array<replay::History,3> history;
+
+    std::uint32_t committed=0;
+
+    Live(unsigned number,const bp::ModelDigest& pin)
+        : identity(number),
+          session{id(number),id(number+100),{}},
+          history{
+              replay::History(logical_binding(session,pin),0),
+              replay::History(logical_binding(session,pin),1),
+              replay::History(logical_binding(session,pin),2)
+          } {}
+};
+
+bp::ModelDigest digest_payload(const bp::Frame& frame) {
+
+    const auto payload=frame.wire().subspan(bp::header_bytes);
+
+    bp::ModelDigest digest{};
+
+    std::size_t count=0;
+
+    fr::check(
+        EVP_Q_digest(
+            nullptr,"SHA256",nullptr,
+            payload.data(),payload.size(),
+            reinterpret_cast<unsigned char*>(digest.data()),
+            &count
+        )==1 &&
+        count==digest.size(),
+        "SHA-256 replay digest failed"
+    );
+
+    return digest;
+}
+
+struct Result final {
+    bc::Tensor output;
+    bp::ModelDigest digest;
+};
+
+int main(int argc,char** argv) {
+
+    try {
+
+        fr::check(argc==7,"Invalid recovery arguments");
+
+        fr::check(
+            std::endian::native==std::endian::little &&
+            sizeof(float)==4,
+            "Reference export requires little-endian FP32"
+        );
+
+        const Config cfg{
+            argv[1],argv[2],argv[3],argv[4],argv[5]
+        };
+
+        const std::string scenario=argv[6];
+
+        const bool insufficient=scenario=="insufficient";
+
+        const bool fault=
+            scenario=="replace-0" ||
+            scenario=="replace-1" ||
+            scenario=="replace-2";
+
+        fr::check(
+            scenario=="normal" || insufficient || fault,
+            "Unknown recovery scenario"
+        );
+
+        const std::size_t spare_stage=
+            fault
+                ? static_cast<std::size_t>(scenario.back()-'0')
+                : 1;
+
+        const auto pin=rt::hex<32>(cfg.model);
+
+        rt::signal_policy();
+
+        fs::current_path(cfg.fixture);
+
+        const auto roster=fr::load_roster(cfg.roster);
+
+        fr::check(roster.size()==4,"Expected four enrolled workers");
+
+        const std::array<fl::Resources,4> reservations_needed{{
+            needs[0],needs[1],needs[2],needs[spare_stage]
+        }};
+
+        const std::array<fl::Allocation,4> roles{
+            fl::Allocation::active,
+            fl::Allocation::active,
+            fl::Allocation::active,
+            fl::Allocation::standby
+        };
+
+        std::vector<fl::Enrollment> enrolled;
+
+        for (std::size_t i=0;i<4;++i) {
+
+            const std::string expected_dns=
+                "worker-00"+std::to_string(i+1)+
+                ".test.brainkoala.invalid";
+
+            fr::check(
+                roster[i].dns==expected_dns &&
+                roster[i].enrollment.domain==
+                    roster[0].enrollment.domain &&
+                roster[i].enrollment.domain_limit==
+                    fl::Resources{1536*mib,4},
+                "Unexpected recovery enrollment"
+            );
+
+            enrolled.push_back(roster[i].enrollment);
+
+            policy(
+                cfg,i,true,
+                insufficient && i==3
+                    ? 128*mib
+                    : reservations_needed[i].memory_bytes
+            );
+        }
+
+        fl::Registry registry(enrolled,fr::lease_seconds);
+
+        const tr::TlsContext context(
+            tr::Role::controller,
+            {"ca.pem","controller.pem","controller.key"}
+        );
+
+        std::array<rt::Socket,4> listeners{
+            rt::listen_private(),
+            rt::listen_private(),
+            rt::listen_private(),
+            rt::listen_private()
+        };
+
+        std::array<Remote,4> remotes;
+
+        const auto scan=[&]() -> std::optional<std::size_t> {
+
+            std::optional<std::size_t> lost;
+
+            for (std::size_t i=0;i<4;++i) {
+
+                if (!remotes[i].peer) continue;
+
+                if (
+                    remotes[i].peer->pulse()!=
+                    fr::PulseResult::renewed
+                ) {
+
+                    fr::check(
+                        !lost.has_value(),
+                        "Multiple worker failures"
+                    );
+
+                    lost=i;
+                }
+            }
+
+            return lost;
+        };
+
+        const auto pulse_all=[&] {
+
+            fr::check(
+                !scan().has_value(),
+                "Unexpected worker disconnect"
+            );
+        };
+
+        std::array<fl::Connection,4> connections{};
+
+        for (std::size_t i=0;i<4;++i) {
+
+            auto& remote=remotes[i];
+
+            remote.child=std::make_unique<ps::Child>();
+
+            remote.child->launch(
+                {
+                    cfg.worker,
+                    std::to_string(i),
+                    std::to_string(rt::port(listeners[i])),
+                    ps::hex_id(roster[i].enrollment.device),
+                    (
+                        cfg.fixture/
+                        ("policy-"+std::to_string(i))
+                    ).string(),
+                    cfg.model
+                },
+                cfg.fixture,
+                "/dev/null",
+                cfg.output/("worker-"+std::to_string(i)+".log")
+            );
+
+            remote.peer=fr::accept_peer(
+                registry,roster[i],context,listeners[i]
+            );
+
+            fr::check(bool(remote.peer),"Worker enrollment failed");
+
+            connections[i]=remote.peer->connection();
+
+            pulse_all();
+        }
+
+        const auto group=registry.reserve_group(
+            connections,reservations_needed,fr::tick(),roles
+        );
+
+        if (insufficient) {
+
+            fr::check(
+                !group &&
+                registry.snapshot(fr::tick())
+                    .outstanding_reservations==0,
+                "Insufficient standby capacity admitted"
+            );
+
+            for (auto& remote:remotes) {
+
+                remote.peer->finish();
+                wait_child(*remote.child,0);
+                remote.peer.reset();
+            }
+
+            fr::check(
+                registry.snapshot(fr::tick()).fresh_connections==0,
+                "Insufficient case leaked connections"
+            );
+
+            std::cout
+                << "INSUFFICIENT_STANDBY_ADMISSION_REJECTED: PASSED\n"
+                << "NO_MODEL_LOAD_ON_REJECTED_ADMISSION: PASSED\n"
+                << "ALL_RECOVERY_RESERVATIONS_RELEASED: PASSED\n";
+
+            return 0;
+        }
+
+        fr::check(
+            group && group->size()==4,
+            "Prepared standby group reservation failed"
+        );
+
+        auto reservations=*group;
+
+        const auto reserved=registry.snapshot(fr::tick());
+
+        const auto expected_memory=
+            832*mib+needs[spare_stage].memory_bytes;
+
+        fr::check(
+            reserved.outstanding_reservations==4 &&
+            reserved.reserved==fl::Resources{expected_memory,4} &&
+            reserved.schedulable==fl::Resources{} &&
+            reservations[3].allocation==fl::Allocation::standby,
+            "Prepared standby resource accounting failed"
+        );
+
+        const auto perform=[&](
+            std::size_t worker,
+            const rw::Command& command
+        ) {
+
+            pulse_all();
+
+            const auto reply=remotes[worker].perform(command);
+
+            fr::check(
+                reply.used<=reservations_needed[worker].memory_bytes,
+                "Worker exceeded reserved payload memory"
+            );
+
+            return reply;
+        };
+
+        for (std::size_t i=0;i<4;++i) {
+
+            const auto stage=i==3 ? spare_stage : i;
+
+            auto command=remotes[i].command(rw::Kind::load,pin);
+
+            command.argument=stage;
+            command.extra=reservations_needed[i].memory_bytes;
+
+            const auto reply=perform(i,command);
+
+            fr::check(
+                !reply.denied &&
+                reply.result==weights[stage] &&
+                reply.used==weights[stage],
+                "Incorrect preloaded model partition"
+            );
+        }
+
+        std::cout
+            << "FOUR_RESIDENT_PARTITIONS_LOADED: PASSED\n"
+            << "PREPARED_STANDBY_READY stage=" << spare_stage
+            << " bytes=" << remotes[3].used
+            << " reserved=" << expected_memory
+            << std::endl;
+
+        std::array<std::size_t,3> route{0,1,2};
+
+        const bc::MemoryBudget buffers(32*mib);
+
+        const auto open_stage=[&](
+            Live& live,std::size_t stage,std::size_t worker
+        ) {
+
+            auto command=remotes[worker].command(
+                rw::Kind::open,pin
+            );
+
+            command.request=live.session.request;
+            command.session=live.session.session;
+            command.argument=128;
+
+            const auto reply=perform(worker,command);
+
+            fr::check(
+                !reply.denied && reply.result>0,
+                "Resident recovery session open failed"
+            );
+
+            live.session.serial[stage]=reply.result;
+        };
+
+        const auto open=[&](Live& live) {
+
+            for (std::size_t stage=0;stage<3;++stage) {
+                open_stage(live,stage,route[stage]);
+            }
+        };
+
+        const auto run_stage=[&](
+            Live& live,
+            std::size_t stage,
+            std::size_t worker,
+            const bp::Frame& retained
+        ) -> Result {
+
+            pulse_all();
+
+            auto command=remotes[worker].command(
+                rw::Kind::execute,pin
+            );
+
+            command.request=live.session.request;
+            command.session=live.session.session;
+            command.serial=live.session.serial[stage];
+            command.argument=retained.layout().position;
+            command.extra=retained.layout().rows;
+
+            const auto binding=rw::binding(
+                command,command.sequence
+            );
+
+            return remotes[worker].peer->resident_operation(
+                [&](tr::TlsChannel& channel,tr::Deadline deadline) {
+
+                    const auto input=replay::rebind_input(
+                        retained,binding,buffers
+                    );
+
+                    channel.write_wire(rw::encode(command),deadline);
+
+                    channel.send(*input,deadline);
+
+                    const auto response=channel.receive(
+                        rw::limits,buffers,deadline,
+                        bp::Expected{
+                            stage==2
+                                ? bp::Kind::logits
+                                : bp::Kind::activation,
+                            binding
+                        }
+                    );
+
+                    fr::check(
+                        response->layout().position==command.argument &&
+                        response->layout().rows==command.extra,
+                        "Recovered output layout mismatch"
+                    );
+
+                    rw::Record raw{};
+
+                    channel.read_wire_exact(raw,deadline);
+
+                    const auto reply=rw::decode_reply(raw,command);
+
+                    fr::check(
+                        !reply.denied &&
+                        reply.result==
+                            command.argument+command.extra &&
+                        reply.used<=
+                            reservations_needed[worker].memory_bytes,
+                        "Resident recovery acknowledgement failed"
+                    );
+
+                    remotes[worker].used=reply.used;
+
+                    return Result{
+                        response->decode_tensor(buffers),
+                        digest_payload(*response)
+                    };
+                }
+            );
+        };
+
+        const auto execute=[&](
+            Live& live,
+            std::uint32_t token,
+            std::ofstream& output
+        ) {
+
+            const auto position=live.committed;
+
+            auto binding=logical_binding(live.session,pin);
+
+            binding.sequence=position+1;
+
+            std::array<std::unique_ptr<bp::Frame>,3> pending;
+
+            std::array<bp::ModelDigest,3> fingerprints{};
+
+            std::optional<bc::Tensor> activation;
+
+            for (std::size_t stage=0;stage<3;++stage) {
+
+                if (stage==0) {
+
+                    const std::array<std::uint32_t,1> ids{token};
+
+                    pending[stage]=bp::Frame::make_tokens(
+                        binding,position,ids,rw::limits,buffers
+                    );
+
+                } else {
+
+                    fr::check(
+                        activation.has_value(),
+                        "Missing resident activation"
+                    );
+
+                    pending[stage]=bp::Frame::make_tensor(
+                        bp::Kind::activation,binding,position,
+                        *activation,rw::limits,buffers
+                    );
+                }
+
+                auto result=run_stage(
+                    live,stage,route[stage],*pending[stage]
+                );
+
+                fingerprints[stage]=result.digest;
+
+                activation.emplace(std::move(result.output));
+            }
+
+            fr::check(
+                activation &&
+                activation->values().size()==49152,
+                "Invalid final model output"
+            );
+
+            // Validate every pending entry before committing
+            // any journal or publishing the logical result.
+            for (std::size_t stage=0;stage<3;++stage) {
+
+                live.history[stage].validate(
+                    *pending[stage],fingerprints[stage]
+                );
+            }
+
+            for (std::size_t stage=0;stage<3;++stage) {
+
+                live.history[stage].append(
+                    std::move(pending[stage]),
+                    fingerprints[stage]
+                );
+            }
+
+            output.write(
+                reinterpret_cast<const char*>(
+                    activation->values().data()
+                ),
+                static_cast<std::streamsize>(
+                    activation->values().size()*sizeof(float)
+                )
+            );
+
+            fr::check(bool(output),"Logical output write failed");
+
+            ++live.committed;
+
+            std::cout
+                << "COMMIT session=" << live.identity
+                << " position=" << position
+                << std::endl;
+        };
+
+        const auto close=[&](Live& live) {
+
+            for (std::size_t stage=0;stage<3;++stage) {
+
+                const auto worker=route[stage];
+
+                auto command=remotes[worker].command(
+                    rw::Kind::close,pin
+                );
+
+                command.request=live.session.request;
+                command.session=live.session.session;
+                command.serial=live.session.serial[stage];
+
+                const auto reply=perform(worker,command);
+
+                fr::check(
+                    !reply.denied && reply.result==0,
+                    "Recovered session close failed"
+                );
+
+                live.history[stage].clear();
+            }
+        };
+
+        std::ofstream a_file(
+            cfg.output/"a.f32",std::ios::binary
+        );
+
+        std::ofstream b_file(
+            cfg.output/"b.f32",std::ios::binary
+        );
+
+        std::ofstream c_file(
+            cfg.output/"c.f32",std::ios::binary
+        );
+
+        fr::check(
+            bool(a_file) && bool(b_file) && bool(c_file),
+            "Cannot create recovery output"
+        );
+
+        const std::array<std::uint32_t,8> a_tokens{
+            1,42,42,123,49151,7,198,123
+        };
+
+        const std::array<std::uint32_t,3> b_tokens{
+            1,42,123
+        };
+
+        Live a(1,pin);
+        Live b(2,pin);
+        Live c(3,pin);
+
+        open(a);
+        open(b);
+
+        for (std::size_t i=0;i<2;++i) {
+
+            execute(a,a_tokens[i],a_file);
+            execute(b,b_tokens[i],b_file);
+        }
+
+        bool promoted=false;
+
+        if (fault) {
+
+            // Inject an actual abrupt process disconnect.
+            // No host process outside this test is signalled.
+            remotes[spare_stage].child->disconnect();
+        }
+
+        // Detect failure from the real authenticated
+        // connection at a committed execution boundary.
+        const auto lost=scan();
+
+        if (lost) {
+
+            const auto stage=*lost;
+
+            fr::check(
+                stage<3 &&
+                stage==spare_stage &&
+                route[stage]==stage &&
+                remotes[3].peer &&
+                remotes[3].used==weights[stage] &&
+                registry.snapshot(fr::tick())
+                    .outstanding_reservations==4,
+                "No compatible prepared standby"
+            );
+
+            std::cout
+                << "PRIMARY_DISCONNECT_DETECTED stage=" << stage
+                << std::endl;
+
+            wait_child(*remotes[stage].child,137);
+
+            fr::check(
+                registry.confirm_stopped(reservations[stage]),
+                "Failed worker cleanup was not confirmed"
+            );
+
+            remotes[stage].peer.reset();
+
+            pulse_all();
+
+            const auto old_standby=reservations[3];
+
+            const auto active=registry.promote_standby(
+                old_standby,fr::tick()
+            );
+
+            fr::check(
+                active &&
+                active->resources==old_standby.resources &&
+                active->serial!=old_standby.serial &&
+                !registry.confirm_stopped(old_standby),
+                "Standby promotion or fencing failed"
+            );
+
+            reservations[3]=*active;
+
+            route[stage]=3;
+
+            promoted=true;
+
+            std::cout
+                << "PRELOADED_STANDBY_PROMOTED stage=" << stage
+                << std::endl;
+
+            std::size_t replayed=0;
+
+            for (Live* live:{&a,&b}) {
+
+                open_stage(*live,stage,3);
+
+                auto& history=live->history[stage];
+
+                fr::check(
+                    history.position()==live->committed,
+                    "Recovery journal position mismatch"
+                );
+
+                for (std::size_t index=0;
+                     index<history.size();
+                     ++index) {
+
+                    const auto& entry=history.at(index);
+
+                    const auto result=run_stage(
+                        *live,stage,3,*entry.input
+                    );
+
+                    history.verify(index,result.digest);
+
+                    ++replayed;
+
+                    std::cout
+                        << "REPLAY_VERIFIED session=" << live->identity
+                        << " stage=" << stage
+                        << " position="
+                        << entry.input->layout().position
+                        << std::endl;
+                }
+            }
+
+            fr::check(
+                replayed==4 &&
+                a.committed==2 &&
+                b.committed==2,
+                "Replay changed logical committed progress"
+            );
+
+            std::cout
+                << "TWO_ACTIVE_SESSIONS_RECOVERED: PASSED\n"
+                << "HEALTHY_PARTITIONS_NOT_REPLAYED: PASSED\n";
+        }
+
+        fr::check(
+            promoted==fault,
+            "Unexpected failure or missing recovery"
+        );
+
+        execute(a,a_tokens[2],a_file);
+        execute(b,b_tokens[2],b_file);
+
+        close(b);
+
+        for (std::size_t i=3;i<a_tokens.size();++i) {
+            execute(a,a_tokens[i],a_file);
+        }
+
+        close(a);
+
+        open(c);
+
+        for (const auto token:a_tokens) {
+            execute(c,token,c_file);
+        }
+
+        close(c);
+
+        for (std::size_t stage=0;stage<3;++stage) {
+
+            fr::check(
+                remotes[route[stage]].used==weights[stage],
+                "Recovered session cleanup leaked cache memory"
+            );
+        }
+
+        fr::check(
+            buffers.snapshot().used_bytes==0,
+            "Recovery journal or controller buffers leaked"
+        );
+
+        a_file.close();
+        b_file.close();
+        c_file.close();
+
+        fr::check(
+            bool(a_file) && bool(b_file) && bool(c_file),
+            "Recovery output close failed"
+        );
+
+        for (std::size_t i=0;i<4;++i) {
+
+            if (!remotes[i].peer) continue;
+
+            auto command=remotes[i].command(
+                rw::Kind::unload,pin
+            );
+
+            const auto reply=perform(i,command);
+
+            fr::check(
+                !reply.denied &&
+                reply.used==0 &&
+                registry.confirm_stopped(reservations[i]),
+                "Recovery resource cleanup failed"
+            );
+        }
+
+        pulse_all();
+
+        for (auto& remote:remotes) {
+
+            if (!remote.peer) continue;
+
+            remote.peer->finish();
+            wait_child(*remote.child,0);
+            remote.peer.reset();
+        }
+
+        const auto final=registry.snapshot(fr::tick());
+
+        fr::check(
+            final.fresh_connections==0 &&
+            final.outstanding_reservations==0 &&
+            final.reserved==fl::Resources{},
+            "Recovery fleet cleanup incomplete"
+        );
+
+        for (const auto& remote:remotes) {
+
+            fr::check(
+                remote.child && !remote.child->running(),
+                "Unreaped recovery worker"
+            );
+        }
+
+        std::cout
+            << "RECOVERY_SUMMARY replacements="
+            << (promoted ? 1 : 0)
+            << " replayed_batches=" << (promoted ? 4 : 0)
+            << " committed_positions="
+            << a.committed+b.committed+c.committed
+            << std::endl;
+
+        if (!promoted) {
+
+            std::cout
+                << "UNUSED_PRELOADED_STANDBY_RELEASED: PASSED\n";
+        }
+
+        std::cout
+            << "ALL_RECOVERY_RESERVATIONS_RELEASED: PASSED\n"
+            << "ALL_RECOVERY_CHILDREN_REAPED: PASSED\n"
+            << "RESIDENT_RECOVERY_ACCEPTANCE: PASSED\n";
+
+        return 0;
+
+    } catch (const std::exception& error) {
+
+        std::cerr << "FAIL: " << error.what() << '\n';
+
+        return 1;
+    }
+}
