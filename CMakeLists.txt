@@ -727,3 +727,77 @@ if(BUILD_TESTING)
     )
 
 endif()
+
+if(BUILD_TESTING)
+
+    add_executable(
+        brainkoala_fleet_control_tests
+        tests/fleet_control_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_fleet_control_tests PRIVATE
+        brainkoala_protocol
+        Threads::Threads
+    )
+
+    bk_strict_warnings(brainkoala_fleet_control_tests)
+
+    add_test(
+        NAME distributed.fleet-control
+        COMMAND brainkoala_fleet_control_tests
+    )
+
+endif()
+
+if(BRAINKOALA_ENABLE_TLS)
+
+    add_executable(
+        bk_fleet_worker
+        src/distributed/fleet_worker.cpp
+    )
+
+    target_link_libraries(
+        bk_fleet_worker PRIVATE
+        brainkoala_transport
+        Threads::Threads
+    )
+
+    bk_strict_warnings(bk_fleet_worker)
+
+    if(BUILD_TESTING)
+
+        add_executable(
+            bk_fleet_fault_worker
+            src/distributed/fleet_worker.cpp
+        )
+
+        target_compile_definitions(
+            bk_fleet_fault_worker PRIVATE
+            BRAINKOALA_FLEET_TEST_FAULTS=1
+        )
+
+        target_link_libraries(
+            bk_fleet_fault_worker PRIVATE
+            brainkoala_transport
+            Threads::Threads
+        )
+
+        bk_strict_warnings(bk_fleet_fault_worker)
+
+        add_executable(
+            bk_fleet_connection_tests
+            tests/fleet_connections.cpp
+        )
+
+        target_link_libraries(
+            bk_fleet_connection_tests PRIVATE
+            brainkoala_transport
+            Threads::Threads
+        )
+
+        bk_strict_warnings(bk_fleet_connection_tests)
+
+    endif()
+
+endif()
