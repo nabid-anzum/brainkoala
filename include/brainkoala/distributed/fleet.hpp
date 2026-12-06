@@ -513,6 +513,97 @@ public:
         return active;
     }
 
+
+    // Reserve a geographically distributed group atomically.
+    // Every selected device must belong to a distinct trusted
+    // hardware capacity domain. This is separate from the
+    // existing shared-domain private integration allocation.
+    //
+    // Heartbeat sequences fence a placement observation that
+    // became obsolete between planning and admission.
+    std::optional<std::vector<Reservation>> reserve_distinct(
+        std::span<const Connection> connections,
+        std::span<const std::uint64_t> heartbeat_sequences,
+        std::span<const Resources> needs,
+        std::span<const Allocation> roles,
+        Tick now
+    ) {
+
+        const std::lock_guard lock(mutex_);
+
+        advance(now);
+
+        const auto count=connections.size();
+
+        if (
+            count<2 ||
+            count>maximum_devices ||
+            heartbeat_sequences.size()!=count ||
+            needs.size()!=count ||
+            roles.size()!=count ||
+            next_serial_>
+                std::numeric_limits<std::uint64_t>::max()-count
+        ) {
+            return std::nullopt;
+        }
+
+        std::array<Record*,maximum_devices> selected{};
+
+        for (std::size_t i=0;i<count;++i) {
+
+            auto* record=find(connections[i].device);
+
+            if (
+                !matches(record,connections[i]) ||
+                record->sequence!=heartbeat_sequences[i] ||
+                !positive(needs[i]) ||
+                !fits(needs[i],schedulable(*record,now)) ||
+                (
+                    roles[i]!=Allocation::active &&
+                    roles[i]!=Allocation::standby
+                )
+            ) {
+                return std::nullopt;
+            }
+
+            for (std::size_t j=0;j<i;++j) {
+
+                if (
+                    selected[j]->enrollment.domain==
+                    record->enrollment.domain
+                ) {
+                    return std::nullopt;
+                }
+            }
+
+            selected[i]=record;
+        }
+
+        // All potentially allocating operations precede
+        // changes to the authoritative reservation records.
+        std::vector<Reservation> result;
+
+        result.reserve(count);
+
+        for (std::size_t i=0;i<count;++i) {
+
+            result.push_back({
+                connections[i],
+                next_serial_+i,
+                needs[i],
+                roles[i]
+            });
+        }
+
+        for (std::size_t i=0;i<count;++i) {
+            selected[i]->reservation=result[i];
+        }
+
+        next_serial_+=count;
+
+        return result;
+    }
+
     // Only the trusted execution supervisor may call this
     // after proving the assignment has stopped and released
     // its allocated resources.

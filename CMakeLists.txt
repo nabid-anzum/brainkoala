@@ -957,3 +957,25 @@ if(BUILD_TESTING)
     )
 
 endif()
+
+if(BUILD_TESTING)
+
+    add_executable(
+        brainkoala_placement_tests
+        tests/placement_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_placement_tests PRIVATE
+        brainkoala_protocol
+        Threads::Threads
+    )
+
+    bk_strict_warnings(brainkoala_placement_tests)
+
+    add_test(
+        NAME distributed.placement
+        COMMAND brainkoala_placement_tests
+    )
+
+endif()
