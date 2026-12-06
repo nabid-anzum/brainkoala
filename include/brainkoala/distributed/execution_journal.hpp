@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <tuple>
@@ -141,10 +142,24 @@ struct FleetStopped final {
     fl::Reservation reservation{};
 };
 
+// Record type 10 binds an entire resource ticket to
+// one execution identity and one model partition.
+struct BindReservation final {
+    fl::Reservation reservation{};
+    std::uint32_t stage=0;
+};
+
+inline constexpr std::uint32_t execution_stages=3;
+
 using Payload=std::variant<
     Restart,Begin,Ready,Commit,Stop,
-    FleetConnected,FleetReserved,FleetPromoted,FleetStopped
+    FleetConnected,FleetReserved,FleetPromoted,FleetStopped,
+    BindReservation
 >;
+
+inline bool is_fleet_payload(const Payload& payload) noexcept {
+    return payload.index()>=5 && payload.index()<=8;
+}
 
 inline bool valid_ticket(const fl::Reservation& ticket) {
 
@@ -267,7 +282,7 @@ inline void validate(const Record& record) {
         return;
     }
 
-    if (record.payload.index()>=5) {
+    if (is_fleet_payload(record.payload)) {
 
         require(
             record.identity==Identity{},
@@ -287,6 +302,15 @@ inline void validate(const Record& record) {
             std::get_if<Begin>(&record.payload)) {
 
         validate(*begin);
+
+    } else if (const auto* binding=
+                   std::get_if<BindReservation>(&record.payload)) {
+
+        require(
+            valid_ticket(binding->reservation) &&
+            binding->stage<execution_stages,
+            "Invalid durable execution binding"
+        );
 
     } else if (const auto* ready=
                    std::get_if<Ready>(&record.payload)) {
@@ -555,6 +579,12 @@ inline RecordBytes encode(const Record& record) {
                    std::get_if<FleetStopped>(&record.payload)) {
 
         detail::write_ticket(bytes,88,stopped->reservation);
+
+    } else if (const auto* binding=
+                   std::get_if<BindReservation>(&record.payload)) {
+
+        detail::write_ticket(bytes,88,binding->reservation);
+        detail::put(bytes,144,4,binding->stage);
     }
 
     return bytes;
@@ -717,6 +747,14 @@ inline Record decode(const RecordBytes& bytes) {
             };
             break;
 
+        case 10:
+
+            record.payload=BindReservation{
+                detail::read_ticket(bytes,88),
+                detail::get32(bytes,144)
+            };
+            break;
+
         default:
             throw std::invalid_argument(
                 "Unknown journal record type"
@@ -743,11 +781,26 @@ enum class Phase {
     failed
 };
 
+struct BoundReservation final {
+
+    Identity identity{};
+    fl::Reservation reservation{};
+    std::uint32_t stage=0;
+    std::uint64_t incarnation=0;
+    bool fenced=false;
+
+    bool operator==(const BoundReservation&) const=default;
+};
+
 struct Execution final {
     Identity identity{};
     Begin specification{};
 
     Phase phase=Phase::needs_replay;
+
+    // Sticky: once an execution uses durable ownership,
+    // removal of all bindings cannot restore legacy mode.
+    bool requires_bindings=false;
 
     std::uint64_t sampler_state=0;
     Digest logits_digest{};
@@ -805,6 +858,76 @@ public:
         return result;
     }
 
+    std::optional<BoundReservation> binding_for(
+        const fl::Reservation& ticket
+    ) const noexcept {
+
+        for (std::size_t i=0;i<fleet_state_.count;++i) {
+
+            const auto& entry=fleet_state_.entries[i];
+
+            if (
+                entry.reservation &&
+                *entry.reservation==ticket
+            ) {
+                return bindings_[i];
+            }
+        }
+
+        return std::nullopt;
+    }
+
+    // Persistent ownership predicate only. This does
+    // not establish live consent, lease freshness,
+    // transport authenticity or permission to execute.
+    bool binding_current(
+        const Identity& identity,
+        const fl::Reservation& ticket,
+        std::uint32_t stage
+    ) const noexcept {
+
+        const auto binding=binding_for(ticket);
+
+        const auto index=find(identity);
+
+        return binding &&
+               !binding->fenced &&
+               binding->identity==identity &&
+               binding->stage==stage &&
+               binding->incarnation==incarnation_ &&
+               index<count_ &&
+               !executions_[index].terminal();
+    }
+
+    bool active_route_complete(
+        const Identity& identity
+    ) const noexcept {
+
+        std::array<bool,execution_stages> stages{};
+
+        for (const auto& binding:bindings_) {
+
+            if (
+                binding &&
+                binding->identity==identity &&
+                binding->reservation.allocation==
+                    fl::Allocation::active &&
+                binding_current(
+                    identity,
+                    binding->reservation,
+                    binding->stage
+                )
+            ) {
+                stages[binding->stage]=true;
+            }
+        }
+
+        return std::all_of(
+            stages.begin(),stages.end(),
+            [](bool present) { return present; }
+        );
+    }
+
     const Execution& get(const Identity& identity) const {
 
         const auto index=find(identity);
@@ -851,10 +974,18 @@ public:
             "Stale or unknown controller incarnation"
         );
 
-        if (record.payload.index()>=5) {
+        if (is_fleet_payload(record.payload)) {
 
             apply_fleet(record.payload);
 
+            sequence_=record.sequence;
+            return;
+        }
+
+        if (const auto* binding=
+                std::get_if<BindReservation>(&record.payload)) {
+
+            apply_binding(record.identity,*binding);
             sequence_=record.sequence;
             return;
         }
@@ -908,6 +1039,10 @@ public:
 
                 require(
                     execution.phase==Phase::needs_replay &&
+                    (
+                        !execution.requires_bindings ||
+                        active_route_complete(execution.identity)
+                    ) &&
                     ready->position==execution.position() &&
                     ready->sampler_state==
                         execution.sampler_state,
@@ -929,6 +1064,10 @@ public:
 
                 require(
                     execution.phase==Phase::ready &&
+                    (
+                        !execution.requires_bindings ||
+                        active_route_complete(execution.identity)
+                    ) &&
                     commit->index==execution.output_count &&
                     commit->position==execution.position() &&
                     commit->sampler_before==
@@ -1004,9 +1143,85 @@ private:
         return nullptr;
     }
 
+    void apply_binding(
+        const Identity& identity,
+        const BindReservation& binding
+    ) {
+
+        const auto index=find(identity);
+
+        require(
+            index<count_ && !executions_[index].terminal(),
+            "Invalid execution for durable binding"
+        );
+
+        const auto& ticket=binding.reservation;
+
+        const auto* entry=find_entry(
+            fleet_state_,ticket.owner.device
+        );
+
+        require(
+            entry &&
+            entry->reservation &&
+            *entry->reservation==ticket &&
+            entry->connected_incarnation==incarnation_,
+            "Binding does not match current durable ownership"
+        );
+
+        const auto slot=static_cast<std::size_t>(
+            entry-fleet_state_.entries.data()
+        );
+
+        require(
+            !bindings_[slot],
+            "Reservation already assigned to an execution"
+        );
+
+        for (const auto& prior:bindings_) {
+
+            if (
+                !prior ||
+                prior->identity!=identity ||
+                prior->incarnation!=incarnation_ ||
+                prior->fenced
+            ) {
+                continue;
+            }
+
+            const bool standby=
+                ticket.allocation==fl::Allocation::standby;
+
+            require(
+                prior->reservation.allocation!=ticket.allocation ||
+                (!standby && prior->stage!=binding.stage),
+                "Duplicate active stage or standby binding"
+            );
+        }
+
+        // Every rejecting check has completed.
+        bindings_[slot]=BoundReservation{
+            identity,ticket,binding.stage,incarnation_,false
+        };
+
+        auto& execution=executions_[index];
+
+        if (
+            !execution.requires_bindings ||
+            ticket.allocation==fl::Allocation::active
+        ) {
+            execution.phase=Phase::needs_replay;
+        }
+
+        execution.requires_bindings=true;
+    }
+
     void apply_fleet(const Payload& payload) {
 
         auto candidate=fleet_state_;
+        auto candidate_bindings=bindings_;
+
+        std::optional<std::size_t> replay_index;
 
         constexpr auto maximum_serial=
             std::numeric_limits<std::uint64_t>::max();
@@ -1187,6 +1402,45 @@ private:
                 "Invalid durable standby promotion"
             );
 
+            const auto slot=static_cast<std::size_t>(
+                entry-candidate.entries.data()
+            );
+
+            auto& promoted=candidate_bindings[slot];
+
+            if (promoted) {
+
+                const auto index=find(promoted->identity);
+
+                require(
+                    index<count_ &&
+                    !executions_[index].terminal() &&
+                    !promoted->fenced &&
+                    promoted->incarnation==incarnation_ &&
+                    promoted->reservation==before,
+                    "Invalid bound standby promotion"
+                );
+
+                // Preserve ownership of the failed primary,
+                // but prohibit further use of its binding.
+                for (auto& prior:candidate_bindings) {
+
+                    if (
+                        prior &&
+                        prior->identity==promoted->identity &&
+                        prior->incarnation==incarnation_ &&
+                        prior->stage==promoted->stage &&
+                        prior->reservation.allocation==
+                            fl::Allocation::active
+                    ) {
+                        prior->fenced=true;
+                    }
+                }
+
+                promoted->reservation=after;
+                replay_index=index;
+            }
+
             entry->reservation=after;
             ++candidate.next_serial;
 
@@ -1206,13 +1460,52 @@ private:
                 "Invalid durable cleanup ownership"
             );
 
+            const auto slot=static_cast<std::size_t>(
+                entry-candidate.entries.data()
+            );
+
+            auto& binding=candidate_bindings[slot];
+
+            if (binding) {
+
+                const auto index=find(binding->identity);
+
+                require(
+                    index<count_ &&
+                    binding->reservation==ticket,
+                    "Inconsistent durable binding cleanup"
+                );
+
+                if (
+                    !binding->fenced &&
+                    binding->incarnation==incarnation_ &&
+                    ticket.allocation==fl::Allocation::active &&
+                    !executions_[index].terminal()
+                ) {
+                    replay_index=index;
+                }
+
+                binding.reset();
+            }
+
             entry->reservation.reset();
         }
 
         fleet_state_=candidate;
+        bindings_=candidate_bindings;
+
+        if (replay_index) {
+            executions_[*replay_index].phase=
+                Phase::needs_replay;
+        }
     }
 
     fl::DurableSnapshot fleet_state_{};
+
+    std::array<
+        std::optional<BoundReservation>,
+        fl::maximum_devices
+    > bindings_{};
 
     std::size_t find(const Identity& identity) const noexcept {
 

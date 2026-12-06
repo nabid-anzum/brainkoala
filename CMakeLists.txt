@@ -1061,7 +1061,8 @@ if(BUILD_TESTING)
 
     bk_strict_warnings(brainkoala_execution_journal_tests)
 
-    foreach(case codec commit fencing isolation boundaries replay capacity)
+    foreach(case codec commit fencing isolation boundaries replay capacity
+        binding-codec binding-route)
 
         add_test(
             NAME distributed.execution-journal.${case}
@@ -1136,7 +1137,8 @@ if(BRAINKOALA_ENABLE_TLS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BUILD_TESTIN
 
     bk_strict_warnings(brainkoala_durable_fleet_tests)
 
-    foreach(case group recovery promotion partial enrollment interleave codec)
+    foreach(case group recovery promotion partial enrollment interleave codec
+        binding-crash binding-partial)
 
         add_test(
             NAME distributed.durable-fleet.${case}

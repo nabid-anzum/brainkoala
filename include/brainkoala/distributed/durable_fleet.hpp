@@ -139,6 +139,28 @@ public:
         append(ej::FleetStopped{reservation});
     }
 
+    void bind_execution(
+        const ej::Identity& identity,
+        const fl::Reservation& reservation,
+        std::uint32_t stage
+    ) {
+
+        if (!healthy()) {
+            throw std::logic_error(
+                "Durable fleet adapter unavailable"
+            );
+        }
+
+        const auto state=store_.snapshot();
+
+        store_.append({
+            state.sequence()+1,
+            state.incarnation(),
+            identity,
+            ej::BindReservation{reservation,stage}
+        });
+    }
+
 private:
 
     void append(const ej::Payload& payload) {

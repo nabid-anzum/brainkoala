@@ -1095,6 +1095,426 @@ void codec() {
     std::cout<<"CANONICAL FLEET RECORD AND EPOCH GUARDS: PASSED\n";
 }
 
+
+ej::Identity binding_identity() {
+
+    ej::Identity result{};
+
+    result.request=id(40);
+    result.session=id(41);
+    result.model[0]=std::byte{42};
+
+    return result;
+}
+
+ej::Begin binding_specification() {
+
+    ej::Begin spec{};
+
+    spec.seed=11;
+    spec.output_limit=3;
+    spec.eos=2;
+    spec.prompt_count=3;
+    spec.prefill_rows=2;
+    spec.prompt[0]=1;
+    spec.prompt[1]=42;
+    spec.prompt[2]=123;
+
+    return spec;
+}
+
+ej::Digest binding_digest(unsigned value) {
+
+    ej::Digest result{};
+    result[0]=static_cast<std::byte>(value);
+
+    return result;
+}
+
+void append_execution(
+    es::Store& store,
+    const ej::Identity& execution,
+    const ej::Payload& payload
+) {
+
+    const auto state=store.snapshot();
+
+    store.append({
+        state.sequence()+1,
+        state.incarnation(),
+        execution,payload
+    });
+}
+
+void binding_crash() {
+
+    Temp temp;
+
+    const auto enrollments=roster();
+    const auto execution=binding_identity();
+
+    const std::array<fl::Allocation,3> active{{
+        fl::Allocation::active,
+        fl::Allocation::active,
+        fl::Allocation::active
+    }};
+
+    crash_child([&] {
+
+        es::Store store(
+            temp.path(),es::OpenMode::create_new
+        );
+
+        df::JournalPersistence persistence(store);
+
+        fl::Registry registry(
+            enrollments,15,&persistence
+        );
+
+        append_execution(
+            store,execution,binding_specification()
+        );
+
+        const auto connections=
+            connect_workers<3>(registry,enrollments);
+
+        const auto tickets=registry.reserve_group(
+            connections,needs,0,active
+        );
+
+        check(
+            tickets.has_value(),
+            "Initial binding route reservation failed"
+        );
+
+        for (std::uint32_t stage=0;stage<3;++stage) {
+
+            persistence.bind_execution(
+                execution,(*tickets)[stage],stage
+            );
+        }
+
+        check(
+            store.snapshot().active_route_complete(execution),
+            "Durable route not committed"
+        );
+
+        append_execution(
+            store,execution,
+            ej::Ready{3,11,binding_digest(10)}
+        );
+
+        append_execution(
+            store,execution,
+            ej::Commit{0,3,7,11,11,binding_digest(20)}
+        );
+
+        terminate_now();
+    });
+
+    {
+        es::Store store(
+            temp.path(),es::OpenMode::recover_existing
+        );
+
+        df::JournalPersistence persistence(store);
+
+        fl::Registry registry(
+            enrollments,15,&persistence
+        );
+
+        const auto restored=store.snapshot();
+        const auto ownership=restored.fleet_snapshot();
+
+        check(
+            restored.incarnation()==2 &&
+            restored.get(execution).requires_bindings &&
+            restored.get(execution).phase==ej::Phase::needs_replay &&
+            restored.get(execution).output_count==1 &&
+            restored.get(execution).output[0]==7 &&
+            restored.get(execution).sampler_state==11 &&
+            !restored.active_route_complete(execution) &&
+            registry.snapshot(0).outstanding_reservations==3,
+            "Controller death lost execution or ownership"
+        );
+
+        for (std::uint32_t stage=0;stage<3;++stage) {
+
+            check(
+                ownership.entries[stage].reservation.has_value(),
+                "Recovered reservation missing"
+            );
+
+            const auto old=
+                *ownership.entries[stage].reservation;
+
+            const auto binding=restored.binding_for(old);
+
+            check(
+                binding &&
+                binding->identity==execution &&
+                binding->incarnation==1 &&
+                !restored.binding_current(
+                    execution,old,stage
+                ),
+                "Previous binding lost or remained current"
+            );
+
+            rejects([&] {
+                persistence.bind_execution(
+                    execution,old,stage
+                );
+            });
+        }
+
+        rejects([&] {
+            append_execution(
+                store,execution,
+                ej::Ready{4,11,binding_digest(20)}
+            );
+        });
+
+        cleanup(registry,ownership);
+
+        const auto connections=
+            connect_workers<3>(registry,enrollments);
+
+        const auto tickets=registry.reserve_group(
+            connections,needs,0,active
+        );
+
+        check(
+            tickets.has_value(),
+            "Reconstructed route reservation failed"
+        );
+
+        for (std::uint32_t stage=0;stage<3;++stage) {
+
+            check(
+                (*tickets)[stage].owner.epoch==2 &&
+                (*tickets)[stage].serial==stage+4,
+                "Reconstructed ownership reused identifiers"
+            );
+
+            persistence.bind_execution(
+                execution,(*tickets)[stage],stage
+            );
+        }
+
+        append_execution(
+            store,execution,
+            ej::Ready{4,11,binding_digest(20)}
+        );
+
+        append_execution(
+            store,execution,
+            ej::Commit{1,4,8,11,11,binding_digest(21)}
+        );
+
+        check(
+            store.snapshot().get(execution).output_count==2 &&
+            store.snapshot().get(execution).output[0]==7 &&
+            store.snapshot().get(execution).output[1]==8,
+            "Recovered commitment history incorrect"
+        );
+
+        cleanup(
+            registry,
+            store.snapshot().fleet_snapshot()
+        );
+    }
+
+    {
+        es::Store store(
+            temp.path(),es::OpenMode::recover_existing
+        );
+
+        const auto state=store.snapshot();
+
+        check(
+            state.incarnation()==3 &&
+            state.get(execution).output_count==2 &&
+            state.get(execution).requires_bindings &&
+            state.get(execution).phase==ej::Phase::needs_replay &&
+            !state.active_route_complete(execution),
+            "Second reopening lost committed history"
+        );
+    }
+
+    std::cout<<"ACTUAL BOUND JOURNAL SIGKILL RECOVERY: PASSED\n";
+    std::cout<<"OBSOLETE INCARNATION BINDING FENCING: PASSED\n";
+    std::cout<<"DURABLE COMMITTED HISTORY PRESERVED: PASSED\n";
+}
+
+void binding_partial() {
+
+    Temp temp;
+
+    const auto enrollments=roster();
+    const auto execution=binding_identity();
+
+    crash_child([&] {
+
+        es::Store store(
+            temp.path(),es::OpenMode::create_new
+        );
+
+        df::JournalPersistence persistence(store);
+
+        fl::Registry registry(
+            enrollments,15,&persistence
+        );
+
+        append_execution(
+            store,execution,binding_specification()
+        );
+
+        const auto connections=
+            connect_workers<1>(registry,enrollments);
+
+        const auto ticket=registry.reserve(
+            connections[0],{300,2},
+            fl::Allocation::active,0
+        );
+
+        check(ticket.has_value(),"Initial ticket missing");
+
+        const auto prefix=fs::file_size(temp.file());
+
+        check(
+            prefix==4*es::frame_bytes,
+            "Unexpected binding journal boundary"
+        );
+
+        struct rlimit limits{};
+
+        check(
+            ::getrlimit(RLIMIT_FSIZE,&limits)==0,
+            "getrlimit failed"
+        );
+
+        limits.rlim_cur=static_cast<rlim_t>(
+            prefix+113
+        );
+
+        check(
+            ::signal(SIGXFSZ,SIG_IGN)!=SIG_ERR,
+            "SIGXFSZ setup failed"
+        );
+
+        check(
+            ::setrlimit(RLIMIT_FSIZE,&limits)==0,
+            "setrlimit failed"
+        );
+
+        bool failed=false;
+
+        try {
+
+            persistence.bind_execution(
+                execution,*ticket,0
+            );
+
+        } catch (const std::system_error& error) {
+
+            check(
+                error.code().value()==EFBIG,
+                "Unexpected partial binding error"
+            );
+
+            failed=true;
+        }
+
+        check(
+            failed &&
+            store.poisoned() &&
+            !persistence.healthy() &&
+            fs::file_size(temp.file())==prefix+113,
+            "Partial binding did not poison storage"
+        );
+
+        rejects([&] {
+            persistence.bind_execution(
+                execution,*ticket,0
+            );
+        });
+
+        rejects([&] {
+            (void)registry.snapshot(0);
+        });
+
+        terminate_now();
+    });
+
+    es::Store store(
+        temp.path(),es::OpenMode::recover_existing
+    );
+
+    df::JournalPersistence persistence(store);
+
+    fl::Registry registry(
+        enrollments,15,&persistence
+    );
+
+    const auto state=store.snapshot();
+    const auto ownership=state.fleet_snapshot();
+
+    check(
+        fs::file_size(temp.file())==5*es::frame_bytes &&
+        state.incarnation()==2 &&
+        state.size()==1 &&
+        ownership.count==1 &&
+        ownership.entries[0].reservation.has_value() &&
+        !state.get(execution).requires_bindings &&
+        registry.snapshot(0).outstanding_reservations==1,
+        "Partial binding became committed"
+    );
+
+    const auto old=*ownership.entries[0].reservation;
+
+    check(
+        !state.binding_for(old),
+        "Incomplete binding survived recovery"
+    );
+
+    rejects([&] {
+        persistence.bind_execution(execution,old,0);
+    });
+
+    cleanup(registry,ownership);
+
+    const auto connections=
+        connect_workers<1>(registry,enrollments);
+
+    const auto fresh=registry.reserve(
+        connections[0],{300,2},
+        fl::Allocation::active,0
+    );
+
+    check(
+        fresh && fresh->serial==2 &&
+        fresh->owner.epoch==2,
+        "Recovered storage reused ownership identifiers"
+    );
+
+    persistence.bind_execution(execution,*fresh,0);
+
+    check(
+        store.snapshot().binding_current(
+            execution,*fresh,0
+        ),
+        "Valid binding after recovery rejected"
+    );
+
+    cleanup(
+        registry,
+        store.snapshot().fleet_snapshot()
+    );
+
+    std::cout<<"PARTIAL BINDING WRITE FAIL-CLOSED: PASSED\n";
+    std::cout<<"PARTIAL BINDING RECOVERY: PASSED\n";
+}
+
 } // namespace
 
 int main(int argc,char** argv) {
@@ -1112,6 +1532,8 @@ int main(int argc,char** argv) {
         else if (name=="enrollment") enrollment();
         else if (name=="interleave") interleave();
         else if (name=="codec") codec();
+        else if (name=="binding-crash") binding_crash();
+        else if (name=="binding-partial") binding_partial();
         else throw std::runtime_error("Unknown test case");
 
         return EXIT_SUCCESS;

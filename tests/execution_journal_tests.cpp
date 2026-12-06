@@ -680,6 +680,313 @@ void capacity() {
     std::cout << "BOUNDED JOURNAL CAPACITY: PASSED\n";
 }
 
+
+void binding_codec() {
+
+    const auto execution=identity(1);
+
+    const ej::fl::Reservation ticket{
+        {identity(20).request,1},
+        7,{300,2},ej::fl::Allocation::active
+    };
+
+    const ej::Record record{
+        10,1,execution,
+        ej::BindReservation{ticket,2}
+    };
+
+    const auto bytes=ej::encode(record);
+    const auto decoded=ej::decode(bytes);
+
+    const auto& binding=
+        std::get<ej::BindReservation>(decoded.payload);
+
+    check(
+        bytes.size()==648 &&
+        bytes[4]==ej::Byte{10} &&
+        decoded.identity==execution &&
+        binding.reservation==ticket &&
+        binding.stage==2 &&
+        ej::encode(decoded)==bytes,
+        "Binding record round trip failed"
+    );
+
+    for (const std::size_t offset:{137U,148U,647U}) {
+
+        auto invalid=bytes;
+        invalid[offset]=ej::Byte{1};
+
+        rejects([&] { (void)ej::decode(invalid); });
+    }
+
+    auto invalid=record;
+
+    invalid.identity={};
+
+    rejects([&] { (void)ej::encode(invalid); });
+
+    invalid=record;
+
+    std::get<ej::BindReservation>(
+        invalid.payload
+    ).stage=3;
+
+    rejects([&] { (void)ej::encode(invalid); });
+
+    invalid=record;
+
+    std::get<ej::BindReservation>(
+        invalid.payload
+    ).reservation.serial=0;
+
+    rejects([&] { (void)ej::encode(invalid); });
+
+    std::cout<<"DURABLE BINDING CODEC: PASSED\n";
+}
+
+void binding_route() {
+
+    namespace fl=ej::fl;
+
+    ej::State state;
+
+    restart(state);
+
+    const auto execution=identity(1);
+    const auto unrelated=identity(2);
+    const auto spec=specification();
+
+    push(state,execution,spec);
+    push(state,unrelated,spec);
+
+    ej::FleetReserved group{};
+
+    group.count=4;
+
+    for (std::size_t i=0;i<4;++i) {
+
+        const fl::Enrollment enrollment{
+            identity(static_cast<unsigned>(20+i)).request,
+            identity(30).request,
+            {1000,8}
+        };
+
+        push(
+            state,{},
+            ej::FleetConnected{enrollment,1}
+        );
+
+        group.reservations[i]={
+            {enrollment.device,1},
+            static_cast<std::uint64_t>(i)+1,
+            {200,1},
+            i==3
+                ? fl::Allocation::standby
+                : fl::Allocation::active
+        };
+    }
+
+    push(state,{},group);
+
+    const auto& a=group.reservations[0];
+    const auto& b=group.reservations[1];
+    const auto& c=group.reservations[2];
+    const auto& standby=group.reservations[3];
+
+    const auto before=state.sequence();
+
+    rejects([&] {
+        push(
+            state,identity(99),
+            ej::BindReservation{a,0}
+        );
+    });
+
+    auto wrong_model=execution;
+    wrong_model.model[1]=ej::Byte{42};
+
+    rejects([&] {
+        push(
+            state,wrong_model,
+            ej::BindReservation{a,0}
+        );
+    });
+
+    auto invalid=a;
+    ++invalid.serial;
+
+    rejects([&] {
+        push(state,execution,ej::BindReservation{invalid,0});
+    });
+
+    invalid=a;
+    ++invalid.owner.epoch;
+
+    rejects([&] {
+        push(state,execution,ej::BindReservation{invalid,0});
+    });
+
+    invalid=a;
+    ++invalid.resources.memory_bytes;
+
+    rejects([&] {
+        push(state,execution,ej::BindReservation{invalid,0});
+    });
+
+    invalid=a;
+    invalid.owner.device=identity(77).request;
+
+    rejects([&] {
+        push(state,execution,ej::BindReservation{invalid,0});
+    });
+
+    check(
+        state.sequence()==before,
+        "Rejected binding mutated journal sequence"
+    );
+
+    push(state,execution,ej::BindReservation{a,0});
+
+    check(
+        state.binding_current(execution,a,0) &&
+        !state.binding_current(unrelated,a,0) &&
+        !state.binding_current(execution,a,1) &&
+        !state.active_route_complete(execution),
+        "Exact binding identity mismatch"
+    );
+
+    rejects([&] {
+        push(state,unrelated,ej::BindReservation{a,0});
+    });
+
+    rejects([&] {
+        push(state,execution,ej::BindReservation{a,0});
+    });
+
+    rejects([&] {
+        push(state,execution,ej::BindReservation{b,0});
+    });
+
+    rejects([&] {
+        push(state,execution,ej::Ready{3,11,digest(10)});
+    });
+
+    push(state,execution,ej::BindReservation{b,1});
+    push(state,execution,ej::BindReservation{c,2});
+    push(state,execution,ej::BindReservation{standby,1});
+
+    check(
+        state.active_route_complete(execution),
+        "Complete durable route not recognized"
+    );
+
+    push(state,execution,ej::Ready{3,11,digest(10)});
+
+    push(
+        state,execution,
+        ej::Commit{0,3,7,11,11,digest(20)}
+    );
+
+    auto replacement=standby;
+    replacement.serial=5;
+    replacement.allocation=fl::Allocation::active;
+
+    push(
+        state,{},
+        ej::FleetPromoted{standby,replacement}
+    );
+
+    const auto old=state.binding_for(b);
+
+    check(
+        old &&
+        old->fenced &&
+        !state.binding_current(execution,b,1) &&
+        !state.binding_for(standby) &&
+        state.binding_current(execution,replacement,1) &&
+        state.active_route_complete(execution) &&
+        state.get(execution).phase==ej::Phase::needs_replay &&
+        state.get(execution).output_count==1 &&
+        state.get(execution).output[0]==7 &&
+        state.fleet_snapshot().entries[1].reservation==b,
+        "Promotion failed to fence old ownership"
+    );
+
+    rejects([&] {
+        push(
+            state,execution,
+            ej::Commit{1,4,8,11,11,digest(21)}
+        );
+    });
+
+    rejects([&] {
+        push(
+            state,execution,
+            ej::Ready{4,11,digest(99)}
+        );
+    });
+
+    push(
+        state,execution,
+        ej::Ready{4,11,digest(20)}
+    );
+
+    // Releasing an already fenced primary does not
+    // invalidate the correctly reconstructed route.
+    push(state,{},ej::FleetStopped{b});
+
+    check(
+        !state.binding_for(b) &&
+        state.get(execution).phase==ej::Phase::ready,
+        "Fenced cleanup invalidated replacement"
+    );
+
+    push(state,{},ej::FleetStopped{a});
+
+    check(
+        state.get(execution).phase==ej::Phase::needs_replay &&
+        !state.active_route_complete(execution) &&
+        !state.binding_for(a),
+        "Active cleanup failed to invalidate route"
+    );
+
+    rejects([&] {
+        push(
+            state,execution,
+            ej::Ready{4,11,digest(20)}
+        );
+    });
+
+    rejects([&] {
+        push(state,unrelated,ej::BindReservation{a,0});
+    });
+
+    push(
+        state,execution,
+        ej::Stop{ej::StopReason::cancelled}
+    );
+
+    check(
+        state.get(execution).requires_bindings &&
+        state.get(execution).output_count==1 &&
+        !state.binding_current(execution,c,2),
+        "Terminal execution remained current"
+    );
+
+    push(state,{},ej::FleetStopped{c});
+    push(state,{},ej::FleetStopped{replacement});
+
+    check(
+        !state.active_route_complete(execution) &&
+        state.get(execution).requires_bindings,
+        "Cleanup restored legacy execution mode"
+    );
+
+    std::cout<<"EXACT EXECUTION RESERVATION IDENTITY: PASSED\n";
+    std::cout<<"BOUND STANDBY PROMOTION FENCING: PASSED\n";
+    std::cout<<"ACTIVE ROUTE RECONSTRUCTION GUARD: PASSED\n";
+}
+
 } // namespace
 
 int main(int argc,char** argv) {
@@ -697,6 +1004,8 @@ int main(int argc,char** argv) {
         else if (name=="boundaries") boundaries();
         else if (name=="replay") replay();
         else if (name=="capacity") capacity();
+        else if (name=="binding-codec") binding_codec();
+        else if (name=="binding-route") binding_route();
         else throw std::runtime_error("Unknown test case");
 
         return EXIT_SUCCESS;
