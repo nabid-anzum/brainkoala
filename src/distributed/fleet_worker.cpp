@@ -2,6 +2,7 @@
 #ifdef BRAINKOALA_RESIDENT_WORKER
 #include "resident_runtime.hpp"
 #include "link_probe_runtime.hpp"
+#include "brainkoala/distributed/calibration_wire.hpp"
 #endif
 
 namespace fr=brainkoala::distributed::fleet_runtime;
@@ -133,6 +134,18 @@ int main(int argc,char** argv) {
             executor(device,epoch,model,argv[4]);
 
         std::uint64_t probe_sequence=1;
+
+        namespace cw=
+            brainkoala::distributed::calibration_wire;
+
+        namespace rrt=
+            brainkoala::distributed::resident_runtime;
+
+        cw::State calibration_state;
+
+        std::unique_ptr<rrt::Executor> calibrator;
+
+        bool resident_started=false;
 #endif
 
         for (;;) {
@@ -149,10 +162,108 @@ int main(int argc,char** argv) {
             namespace lpr=
                 brainkoala::distributed::link_probe_runtime;
 
+            if (cw::is_record(raw)) {
+
+                fr::check(
+                    !resident_started &&
+                    !executor.loaded(),
+                    "Calibration requires pre-admission state"
+                );
+
+                const auto command=cw::decode(raw);
+
+                fr::check(
+                    command.owner==fl::Connection{device,epoch} &&
+                    command.model==model,
+                    "Calibration connection binding mismatch"
+                );
+
+                calibration_state.require(command);
+
+                const auto deadline=std::min(
+                    expiry,tr::Clock::now()+8s
+                );
+
+                const auto phase=cw::phase(
+                    command.sequence
+                );
+
+                if (phase==1) {
+
+                    fr::check(
+                        !calibrator,
+                        "Calibration executor already active"
+                    );
+
+                    calibrator=std::make_unique<rrt::Executor>(
+                        device,epoch,model,argv[4]
+                    );
+
+                } else {
+
+                    fr::check(
+                        bool(calibrator),
+                        "Missing temporary calibration executor"
+                    );
+                }
+
+                std::uint64_t local_forward_us=0;
+
+                const auto reply=calibrator->process(
+                    channel,
+                    brainkoala::distributed::resident_wire::encode(
+                        cw::resident_command(command)
+                    ),
+                    deadline,
+                    &local_forward_us
+                );
+
+                fr::check(
+                    !reply.denied,
+                    "Calibration resident operation denied"
+                );
+
+                if (phase==cw::round_commands) {
+
+                    fr::check(
+                        !calibrator->loaded() &&
+                        reply.used==0,
+                        "Calibration cleanup incomplete"
+                    );
+
+                    calibrator.reset();
+                }
+
+                channel.write_wire(
+                    cw::encode_reply(
+                        command,
+                        {
+                            reply.result,
+                            reply.used,
+                            local_forward_us
+                        }
+                    ),
+                    deadline
+                );
+
+                calibration_state.commit(command);
+
+                std::cout
+                    << "CALIBRATION_ACK sequence="
+                    << command.sequence
+                    << " stage=" << command.stage
+                    << " reservation=" << command.reservation
+                    << " phase=" << phase
+                    << std::endl;
+
+                continue;
+            }
+
             if (lp::is_probe(raw)) {
 
                 fr::check(
-                    !executor.loaded(),
+                    !executor.loaded() &&
+                    !calibrator,
                     "Probes require an idle unloaded worker"
                 );
 
@@ -207,6 +318,14 @@ int main(int argc,char** argv) {
                     ::is_command(raw)
             ) {
 
+                fr::check(
+                    !calibrator &&
+                    !calibration_state.active(),
+                    "Resident execution during calibration"
+                );
+
+                resident_started=true;
+
                 executor.process(
                     channel,raw,
                     std::min(expiry,tr::Clock::now()+8s)
@@ -244,6 +363,10 @@ int main(int argc,char** argv) {
 
             executor.ensure_live(expiry);
 
+            if (calibrator) {
+                calibrator->ensure_live(expiry);
+            }
+
 #endif
 
             if (message.kind==fc::Kind::stop) {
@@ -251,8 +374,10 @@ int main(int argc,char** argv) {
 #ifdef BRAINKOALA_RESIDENT_WORKER
 
                 fr::check(
-                    !executor.loaded(),
-                    "Unload resident weights before stopping"
+                    !executor.loaded() &&
+                    !calibrator &&
+                    !calibration_state.active(),
+                    "Unload resident and calibration weights before stopping"
                 );
 
 #endif

@@ -72,11 +72,16 @@ public:
         );
     }
 
-    void process(
+    rw::Reply process(
         tr::TlsChannel& channel,
         const rw::Record& raw,
-        tr::Deadline deadline
+        tr::Deadline deadline,
+        std::uint64_t* calibration_local=nullptr
     ) {
+
+        if (calibration_local) {
+            *calibration_local=0;
+        }
 
         const auto command=rw::decode(raw);
 
@@ -149,7 +154,11 @@ public:
                 reply.result=model_->resident_bytes();
 
                 std::cout
-                    << "REMOTE_MODEL_LOAD stage=" << stage_
+                    << (
+                        calibration_local
+                            ? "CALIBRATION_MODEL_LOAD stage="
+                            : "REMOTE_MODEL_LOAD stage="
+                    ) << stage_
                     << " bytes=" << reply.result
                     << " pid=" << ::getpid()
                     << std::endl;
@@ -213,7 +222,9 @@ public:
                 );
 
 #ifdef BRAINKOALA_RESIDENT_TEST_FAULTS
-                inject_disconnect(command,"before");
+                if (!calibration_local) {
+                    inject_disconnect(command,"before");
+                }
 #endif
 
                 const auto local_started=
@@ -260,6 +271,10 @@ public:
                         )
                         : std::uint64_t{1};
 
+                if (calibration_local) {
+                    *calibration_local=local_us;
+                }
+
                 reply.result=model_->position(ticket);
 
                 fr::check(
@@ -284,7 +299,11 @@ public:
                 channel.send(*output,deadline);
 
                 std::cout
-                    << "PARTITION_LOCAL epoch=" << epoch_
+                    << (
+                        calibration_local
+                            ? "CALIBRATION_LOCAL epoch="
+                            : "PARTITION_LOCAL epoch="
+                    ) << epoch_
                     << " sequence=" << command.sequence
                     << " stage=" << stage_
                     << " serial=" << command.serial
@@ -294,14 +313,20 @@ public:
                     << std::endl;
 
                 std::cout
-                    << "REMOTE_EXEC stage=" << stage_
+                    << (
+                        calibration_local
+                            ? "CALIBRATION_EXEC stage="
+                            : "REMOTE_EXEC stage="
+                    ) << stage_
                     << " serial=" << command.serial
                     << " position=" << command.argument
                     << " rows=" << command.extra
                     << std::endl;
 
 #ifdef BRAINKOALA_RESIDENT_TEST_FAULTS
-                inject_disconnect(command,"after");
+                if (!calibration_local) {
+                    inject_disconnect(command,"after");
+                }
 #endif
 
                 break;
@@ -337,7 +362,11 @@ public:
                     reserved_=0;
 
                     std::cout
-                        << "REMOTE_MODEL_UNLOAD stage="
+                        << (
+                            calibration_local
+                                ? "CALIBRATION_MODEL_UNLOAD stage="
+                                : "REMOTE_MODEL_UNLOAD stage="
+                        )
                         << stage_ << " bytes=0"
                         << std::endl;
                 }
@@ -349,12 +378,17 @@ public:
 
         reply.used=used();
 
-        channel.write_wire(
-            rw::encode_reply(command,reply),
-            deadline
-        );
+        if (!calibration_local) {
+
+            channel.write_wire(
+                rw::encode_reply(command,reply),
+                deadline
+            );
+        }
 
         sequence_=command.sequence;
+
+        return reply;
     }
 
 private:

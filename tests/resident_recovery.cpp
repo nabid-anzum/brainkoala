@@ -5,6 +5,7 @@
 
 #include "../src/distributed/fleet_control_runtime.hpp"
 #include "../src/distributed/link_probe_runtime.hpp"
+#include "brainkoala/distributed/calibration_wire.hpp"
 
 #include <cstdlib>
 #include "../src/distributed/private_supervisor.hpp"
@@ -741,6 +742,547 @@ int main(int argc,char** argv) {
             std::cout
                 << "AUTHENTICATED_LINK_MEASUREMENTS: PASSED"
                 << std::endl;
+        }
+
+
+        namespace cw=
+            brainkoala::distributed::calibration_wire;
+
+        const auto* calibration_setting=
+            std::getenv("BK_PRIVATE_CALIBRATION_TEST");
+
+        const std::string calibration_mode=
+            calibration_setting
+                ? calibration_setting
+                : "none";
+
+        fr::check(
+            calibration_mode=="none" ||
+            calibration_mode=="measure" ||
+            calibration_mode=="replay" ||
+            calibration_mode=="withdraw",
+            "Invalid private calibration scenario"
+        );
+
+        if (calibration_mode!="none") {
+
+            fr::check(
+                !insufficient &&
+                measurement_mode=="measure",
+                "Calibration requires accepted live link probes"
+            );
+
+            const bc::MemoryBudget calibration_buffers(
+                32*mib
+            );
+
+            constexpr std::array<std::uint32_t,4> tokens{
+                1,42,42,123
+            };
+
+            std::array<
+                std::array<std::optional<bc::Tensor>,4>,
+                3
+            > outputs{};
+
+            std::array<
+                std::array<bp::ModelDigest,4>,
+                3
+            > digests{};
+
+            std::array<std::uint64_t,4> next{
+                1,1,1,1
+            };
+
+            struct Observation final {
+
+                cw::Reply reply{};
+
+                std::uint64_t service_us=0;
+
+                bp::ModelDigest digest{};
+
+                std::optional<bc::Tensor> tensor;
+            };
+
+            const auto operation=[&](
+                std::size_t worker,
+                const cw::Command& command,
+                bool renew=true
+            ) -> Observation {
+
+                if (renew) {
+                    pulse_all();
+                }
+
+                const auto resident=
+                    cw::resident_command(command);
+
+                const auto binding=rw::binding(
+                    resident,resident.sequence
+                );
+
+                std::unique_ptr<bp::Frame> input;
+
+                if (cw::executes(command.sequence)) {
+
+                    const auto position=
+                        static_cast<std::size_t>(
+                            resident.argument
+                        );
+
+                    if (command.stage==0) {
+
+                        input=bp::Frame::make_tokens(
+                            binding,
+                            static_cast<std::uint32_t>(
+                                position
+                            ),
+                            std::span(tokens).subspan(
+                                position,1
+                            ),
+                            rw::limits,
+                            calibration_buffers
+                        );
+
+                    } else {
+
+                        const auto& activation=
+                            outputs[command.stage-1][position];
+
+                        fr::check(
+                            activation.has_value(),
+                            "Missing calibration activation"
+                        );
+
+                        input=bp::Frame::make_tensor(
+                            bp::Kind::activation,
+                            binding,
+                            static_cast<std::uint32_t>(
+                                position
+                            ),
+                            *activation,
+                            rw::limits,
+                            calibration_buffers
+                        );
+                    }
+                }
+
+                return remotes[worker].peer->resident_operation(
+                    [&](tr::TlsChannel& channel,
+                        tr::Deadline deadline) {
+
+                        Observation observed{};
+
+                        const auto started=tr::Clock::now();
+
+                        channel.write_wire(
+                            cw::encode(command),
+                            deadline
+                        );
+
+                        if (input) {
+
+                            channel.send(*input,deadline);
+
+                            const auto response=channel.receive(
+                                rw::limits,
+                                calibration_buffers,
+                                deadline,
+                                bp::Expected{
+                                    command.stage==2
+                                        ? bp::Kind::logits
+                                        : bp::Kind::activation,
+                                    binding
+                                }
+                            );
+
+                            fr::check(
+                                response->layout().position==
+                                    resident.argument &&
+                                response->layout().rows==1,
+                                "Calibration output layout mismatch"
+                            );
+
+                            observed.digest=
+                                digest_payload(*response);
+
+                            observed.tensor.emplace(
+                                response->decode_tensor(
+                                    calibration_buffers
+                                )
+                            );
+                        }
+
+                        cw::Record raw{};
+
+                        channel.read_wire_exact(
+                            raw,deadline
+                        );
+
+                        observed.reply=cw::decode_reply(
+                            raw,command
+                        );
+
+                        observed.service_us=
+                            lpr::elapsed_us(started);
+
+                        fr::check(
+                            pl::valid_duration(
+                                observed.service_us
+                            ) &&
+                            observed.reply.local_forward_us<=
+                                observed.service_us,
+                            "Invalid calibration timing envelope"
+                        );
+
+                        return observed;
+                    }
+                );
+            };
+
+            const auto reserve_calibration=[&](
+                std::size_t worker,
+                std::size_t stage
+            ) {
+
+                pulse_all();
+
+                const auto reservation=registry.reserve(
+                    connections[worker],
+                    needs[stage],
+                    fl::Allocation::active,
+                    fr::tick()
+                );
+
+                fr::check(
+                    reservation.has_value(),
+                    "Calibration reservation denied"
+                );
+
+                const auto snapshot=registry.snapshot(
+                    fr::tick()
+                );
+
+                fr::check(
+                    snapshot.outstanding_reservations==1 &&
+                    snapshot.reserved==needs[stage] &&
+                    snapshot.schedulable_domains==0,
+                    "Calibration shared-domain accounting failed"
+                );
+
+                return *reservation;
+            };
+
+            if (calibration_mode!="measure") {
+
+                const auto reservation=
+                    reserve_calibration(0,0);
+
+                const cw::Command first{
+                    connections[0],pin,1,0,
+                    reservation.serial
+                };
+
+                const auto loaded=operation(0,first);
+
+                fr::check(
+                    loaded.reply.result==weights[0] &&
+                    loaded.reply.used==weights[0],
+                    "Negative calibration fixture load failed"
+                );
+
+                auto invalid=first;
+
+                if (calibration_mode=="withdraw") {
+
+                    policy(
+                        cfg,0,false,
+                        needs[0].memory_bytes
+                    );
+
+                    // The next sequence is valid, but local
+                    // contributor consent has been withdrawn.
+                    invalid.sequence=2;
+                }
+
+                bool rejected=false;
+
+                try {
+
+                    // Do not renew here: exercise the
+                    // actual calibration command rejection.
+                    (void)operation(0,invalid,false);
+
+                } catch (const tr::Error&) {
+
+                    rejected=true;
+                }
+
+                fr::check(
+                    rejected &&
+                    registry.snapshot(fr::tick())
+                        .outstanding_reservations==1,
+                    "Calibration failure did not fence resources"
+                );
+
+                std::cout
+                    << "FAILED_CALIBRATION_RESERVATION_FENCED: PASSED\n";
+
+                wait_child(*remotes[0].child,1);
+
+                fr::check(
+                    registry.confirm_stopped(reservation),
+                    "Failed calibration child cleanup unconfirmed"
+                );
+
+                remotes[0].peer.reset();
+
+                for (std::size_t i=1;i<4;++i) {
+
+                    remotes[i].peer->finish();
+
+                    wait_child(*remotes[i].child,0);
+
+                    remotes[i].peer.reset();
+                }
+
+                const auto final=registry.snapshot(
+                    fr::tick()
+                );
+
+                fr::check(
+                    final.outstanding_reservations==0 &&
+                    final.reserved==fl::Resources{} &&
+                    final.fresh_connections==0,
+                    "Negative calibration cleanup leaked resources"
+                );
+
+                std::cout
+                    << (
+                        calibration_mode=="withdraw"
+                            ? "LIVE_CALIBRATION_WITHDRAWAL: PASSED\n"
+                            : "LIVE_CALIBRATION_REPLAY_REJECTION: PASSED\n"
+                    )
+                    << "ALL_RECOVERY_RESERVATIONS_RELEASED: PASSED\n"
+                    << "ALL_RECOVERY_CHILDREN_REAPED: PASSED\n";
+
+                return 0;
+            }
+
+            const auto round=[&](
+                std::size_t worker,
+                std::size_t stage
+            ) {
+
+                const auto reservation=
+                    reserve_calibration(worker,stage);
+
+                std::array<std::uint64_t,3> service_samples{};
+
+                for (std::uint64_t phase=1;
+                     phase<=cw::round_commands;
+                     ++phase) {
+
+                    const cw::Command command{
+                        connections[worker],
+                        pin,
+                        next[worker],
+                        stage,
+                        reservation.serial
+                    };
+
+                    fr::check(
+                        cw::phase(command.sequence)==phase,
+                        "Controller calibration sequence mismatch"
+                    );
+
+                    auto observed=operation(worker,command);
+
+                    ++next[worker];
+
+                    if (phase==1 || phase==7) {
+
+                        fr::check(
+                            observed.reply.used==weights[stage],
+                            "Unexpected calibration weight allocation"
+                        );
+
+                        if (phase==1) {
+
+                            fr::check(
+                                observed.reply.result==weights[stage],
+                                "Incorrect calibrated partition"
+                            );
+                        }
+                    }
+
+                    if (cw::executes(command.sequence)) {
+
+                        const auto position=
+                            static_cast<std::size_t>(phase-3);
+
+                        fr::check(
+                            observed.tensor.has_value(),
+                            "Calibration returned no neural output"
+                        );
+
+                        if (worker==stage) {
+
+                            outputs[stage][position].emplace(
+                                std::move(*observed.tensor)
+                            );
+
+                            digests[stage][position]=
+                                observed.digest;
+
+                        } else {
+
+                            fr::check(
+                                outputs[stage][position].has_value() &&
+                                observed.digest==
+                                    digests[stage][position],
+                                "Alternative worker output mismatch"
+                            );
+
+                            std::cout
+                                << "CALIBRATION_ALTERNATIVE_EXACT worker="
+                                << worker
+                                << " stage=" << stage
+                                << " position=" << position
+                                << std::endl;
+                        }
+
+                        if (phase>=4) {
+
+                            service_samples[phase-4]=
+                                observed.service_us;
+                        }
+
+                        std::cout
+                            << "CALIBRATION_SAMPLE worker=" << worker
+                            << " stage=" << stage
+                            << " epoch=" << command.owner.epoch
+                            << " sequence=" << command.sequence
+                            << " position=" << position
+                            << " warmup=" << (phase==3)
+                            << " local_us="
+                            << observed.reply.local_forward_us
+                            << " service_us="
+                            << observed.service_us
+                            << std::endl;
+                    }
+
+                    if (phase==8) {
+
+                        fr::check(
+                            observed.reply.used==0 &&
+                            observed.reply.result==0,
+                            "Calibration retained temporary resources"
+                        );
+                    }
+                }
+
+                // Private trusted test workers have returned
+                // a validated zero-allocation unload response.
+                // This is not a production remote cleanup proof.
+                fr::check(
+                    registry.confirm_stopped(reservation) &&
+                    registry.snapshot(fr::tick())
+                        .outstanding_reservations==0,
+                    "Calibration reservation release failed"
+                );
+
+                std::cout
+                    << "CALIBRATION_ROUND worker=" << worker
+                    << " stage=" << stage
+                    << " epoch=" << connections[worker].epoch
+                    << " measured_at=" << fr::tick()
+                    << " service_p95_us="
+                    << *std::max_element(
+                        service_samples.begin(),
+                        service_samples.end()
+                    )
+                    << " reservation=" << reservation.serial
+                    << std::endl;
+            };
+
+            // Actual cooperative execution of the pinned
+            // model, using a fixed non-user calibration input.
+            round(0,0);
+            round(1,1);
+            round(2,2);
+
+            // Same partition, same input, different worker.
+            round(3,spare_stage);
+
+            // Demonstrate a second compatible partition
+            // on an already calibrated authenticated epoch.
+            round(0,1);
+
+            {
+                std::ofstream out(
+                    cfg.output/"calibration.f32",
+                    std::ios::binary
+                );
+
+                fr::check(
+                    bool(out),
+                    "Cannot create calibration reference output"
+                );
+
+                for (const auto& value:outputs[2]) {
+
+                    fr::check(
+                        value.has_value() &&
+                        value->values().size()==49152,
+                        "Invalid calibration logit count"
+                    );
+
+                    out.write(
+                        reinterpret_cast<const char*>(
+                            value->values().data()
+                        ),
+                        static_cast<std::streamsize>(
+                            value->values().size()*sizeof(float)
+                        )
+                    );
+                }
+
+                out.close();
+
+                fr::check(
+                    bool(out),
+                    "Calibration reference output write failed"
+                );
+            }
+
+            for (auto& stage:outputs) {
+
+                for (auto& value:stage) {
+                    value.reset();
+                }
+            }
+
+            pulse_all();
+
+            const auto final=registry.snapshot(
+                fr::tick()
+            );
+
+            fr::check(
+                calibration_buffers.snapshot().used_bytes==0 &&
+                final.outstanding_reservations==0 &&
+                final.reserved==fl::Resources{} &&
+                final.fresh_connections==4 &&
+                final.schedulable_domains==1,
+                "Pre-admission calibration cleanup incomplete"
+            );
+
+            std::cout
+                << "CALIBRATION_SHARED_DOMAIN_COUNT: 1\n"
+                << "CALIBRATION_TEMPORARY_RESOURCES_RELEASED: PASSED\n"
+                << "CALIBRATION_PRE_ADMISSION: PASSED\n";
         }
 
         const auto group=registry.reserve_group(

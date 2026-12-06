@@ -147,3 +147,64 @@ or trusted remote calibration on untrusted devices.
 
 Pre-admission calibration, live scheduler integration
 and physical-network acceptance remain future steps.
+
+## Bounded pre-admission partition calibration
+
+BKC1 defines a separate canonical calibration protocol
+on an existing authenticated private fleet connection.
+
+Each round binds the device, connection epoch, model,
+partition, reservation serial and exact next sequence.
+
+A round consists of load, open, four single-row forward
+operations, close and unload. The first row is a warmup.
+At most one round per partition and three rounds per
+connection epoch are permitted.
+
+The controller reserves actual consented capacity before
+calibration. The worker uses a temporary resident executor.
+It checks existing local authorization, capacity and lease
+restrictions. Calibration cannot renew the fleet lease.
+
+Normal inference cannot interleave with a calibration
+round. Calibration cannot begin after ordinary resident
+execution has started. The ordinary resident executor
+retains its independent model load and session lifecycle.
+
+Calibration uses actual pinned pretrained model partitions
+and a fixed non-user token sequence. Downstream partitions
+receive real preceding partition activations.
+
+The controller measures the complete acknowledged service
+duration, including transport and response validation.
+
+Worker-local forward timing is authenticated telemetry,
+not independently verified computation or proof of work.
+It is retained separately from controller observations.
+
+Do not add another complete network-service estimate to
+the already measured end-to-end calibration service time.
+Integration of the two measurement bases requires explicit
+cost-model semantics and profile freshness rules.
+
+All three measured rows contribute to a conservative
+maximum service duration. This tiny bounded sample is a
+calibration estimate, not a production latency percentile
+or a representative long-context benchmark.
+
+Alternative workers are checked against identical
+partition inputs and output payload digests.
+
+The trusted private supervisor checks failed-child
+termination before releasing a fenced reservation.
+Successful temporary unloads report zero allocations.
+
+This is not yet a production remote cleanup proof,
+dishonest-worker detection mechanism or credit receipt.
+
+The existing test workload continues into normal resident
+execution on the same connection epochs after calibration.
+
+Live planner-controlled placement, persistent profile
+management, geographically distributed execution and
+physical-device acceptance remain separate pending gates.
