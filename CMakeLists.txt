@@ -666,3 +666,25 @@ if(BUILD_TESTING)
     )
 
 endif()
+
+if(BUILD_TESTING)
+
+    add_executable(
+        brainkoala_admission_tests
+        tests/admission_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_admission_tests PRIVATE
+        brainkoala_protocol
+        Threads::Threads
+    )
+
+    bk_strict_warnings(brainkoala_admission_tests)
+
+    add_test(
+        NAME distributed.admission
+        COMMAND brainkoala_admission_tests
+    )
+
+endif()
