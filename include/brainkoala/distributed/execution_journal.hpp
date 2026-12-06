@@ -1,6 +1,7 @@
 #pragma once
 
 #include "brainkoala/distributed/resident_generation.hpp"
+#include "brainkoala/distributed/fleet.hpp"
 #include "brainkoala/protocol/frame.hpp"
 
 #include <algorithm>
@@ -19,6 +20,7 @@ namespace brainkoala::distributed::execution_journal {
 namespace bp=brainkoala::protocol;
 namespace bc=brainkoala::core;
 namespace rg=resident_generation;
+namespace fl=fleet;
 
 using Byte=std::byte;
 using Digest=bp::ModelDigest;
@@ -117,9 +119,100 @@ struct Stop final {
     StopReason reason=StopReason::cancelled;
 };
 
+struct FleetConnected final {
+    fl::Enrollment enrollment{};
+    std::uint64_t epoch=0;
+};
+
+struct FleetReserved final {
+    std::uint32_t count=0;
+
+    std::array<
+        fl::Reservation,fl::maximum_durable_group
+    > reservations{};
+};
+
+struct FleetPromoted final {
+    fl::Reservation previous{};
+    fl::Reservation replacement{};
+};
+
+struct FleetStopped final {
+    fl::Reservation reservation{};
+};
+
 using Payload=std::variant<
-    Restart,Begin,Ready,Commit,Stop
+    Restart,Begin,Ready,Commit,Stop,
+    FleetConnected,FleetReserved,FleetPromoted,FleetStopped
 >;
+
+inline bool valid_ticket(const fl::Reservation& ticket) {
+
+    return fl::nonzero(ticket.owner.device) &&
+           ticket.owner.epoch>0 &&
+           ticket.serial>0 &&
+           fl::positive(ticket.resources) &&
+           fl::bounded(ticket.resources) &&
+           (
+               ticket.allocation==fl::Allocation::active ||
+               ticket.allocation==fl::Allocation::standby
+           );
+}
+
+inline void validate_fleet(const Payload& payload) {
+
+    if (const auto* connection=
+            std::get_if<FleetConnected>(&payload)) {
+
+        const auto& e=connection->enrollment;
+
+        require(
+            fl::nonzero(e.device) &&
+            fl::nonzero(e.domain) &&
+            fl::positive(e.domain_limit) &&
+            fl::bounded(e.domain_limit) &&
+            connection->epoch>0,
+            "Invalid durable fleet connection"
+        );
+
+    } else if (const auto* group=
+                   std::get_if<FleetReserved>(&payload)) {
+
+        require(
+            group->count>0 &&
+            group->count<=fl::maximum_durable_group,
+            "Invalid durable reservation group size"
+        );
+
+        for (std::size_t i=0;i<group->reservations.size();++i) {
+
+            require(
+                i<group->count
+                    ? valid_ticket(group->reservations[i])
+                    : group->reservations[i]==fl::Reservation{},
+                "Invalid durable group ticket"
+            );
+        }
+
+    } else if (const auto* promotion=
+                   std::get_if<FleetPromoted>(&payload)) {
+
+        require(
+            valid_ticket(promotion->previous) &&
+            valid_ticket(promotion->replacement),
+            "Invalid durable promotion ticket"
+        );
+
+    } else {
+
+        require(
+            valid_ticket(
+                std::get<FleetStopped>(payload).reservation
+            ),
+            "Invalid durable cleanup ticket"
+        );
+    }
+}
 
 struct Record final {
     std::uint64_t sequence=0;
@@ -171,6 +264,17 @@ inline void validate(const Record& record) {
             record.identity==Identity{},
             "Unexpected restart execution identity"
         );
+        return;
+    }
+
+    if (record.payload.index()>=5) {
+
+        require(
+            record.identity==Identity{},
+            "Unexpected fleet record execution identity"
+        );
+
+        validate_fleet(record.payload);
         return;
     }
 
@@ -283,6 +387,52 @@ inline void read_array(
     );
 }
 
+// Canonical 56-byte reservation ticket.
+inline void write_ticket(
+    RecordBytes& bytes,
+    std::size_t offset,
+    const fl::Reservation& ticket
+) {
+
+    write_array(bytes,offset,ticket.owner.device);
+    put(bytes,offset+16,8,ticket.owner.epoch);
+    put(bytes,offset+24,8,ticket.serial);
+    put(bytes,offset+32,8,ticket.resources.memory_bytes);
+    put(bytes,offset+40,8,ticket.resources.cpu_threads);
+
+    bytes[offset+48]=
+        ticket.allocation==fl::Allocation::standby
+        ? Byte{1} : Byte{0};
+}
+
+inline fl::Reservation read_ticket(
+    const RecordBytes& bytes,
+    std::size_t offset
+) {
+
+    fl::Reservation ticket{};
+
+    read_array(bytes,offset,ticket.owner.device);
+
+    ticket.owner.epoch=get(bytes,offset+16,8);
+    ticket.serial=get(bytes,offset+24,8);
+    ticket.resources.memory_bytes=get(bytes,offset+32,8);
+    ticket.resources.cpu_threads=get(bytes,offset+40,8);
+
+    const auto role=std::to_integer<unsigned>(
+        bytes[offset+48]
+    );
+
+    require(role<=1,"Invalid encoded reservation role");
+
+    ticket.allocation=
+        role==1
+        ? fl::Allocation::standby
+        : fl::Allocation::active;
+
+    return ticket;
+}
+
 } // namespace detail
 
 inline RecordBytes encode(const Record& record) {
@@ -370,6 +520,41 @@ inline RecordBytes encode(const Record& record) {
                    std::get_if<Stop>(&record.payload)) {
 
         bytes[88]=static_cast<Byte>(stop->reason);
+
+    } else if (const auto* connection=
+                   std::get_if<FleetConnected>(&record.payload)) {
+
+        const auto& e=connection->enrollment;
+
+        detail::write_array(bytes,88,e.device);
+        detail::write_array(bytes,104,e.domain);
+
+        detail::put(bytes,120,8,e.domain_limit.memory_bytes);
+        detail::put(bytes,128,8,e.domain_limit.cpu_threads);
+        detail::put(bytes,136,8,connection->epoch);
+
+    } else if (const auto* group=
+                   std::get_if<FleetReserved>(&record.payload)) {
+
+        detail::put(bytes,88,4,group->count);
+
+        for (std::size_t i=0;i<group->reservations.size();++i) {
+
+            detail::write_ticket(
+                bytes,92+i*56,group->reservations[i]
+            );
+        }
+
+    } else if (const auto* promotion=
+                   std::get_if<FleetPromoted>(&record.payload)) {
+
+        detail::write_ticket(bytes,88,promotion->previous);
+        detail::write_ticket(bytes,144,promotion->replacement);
+
+    } else if (const auto* stopped=
+                   std::get_if<FleetStopped>(&record.payload)) {
+
+        detail::write_ticket(bytes,88,stopped->reservation);
     }
 
     return bytes;
@@ -476,6 +661,62 @@ inline Record decode(const RecordBytes& bytes) {
             };
             break;
 
+        case 6: {
+
+            FleetConnected connection{};
+
+            detail::read_array(
+                bytes,88,connection.enrollment.device
+            );
+
+            detail::read_array(
+                bytes,104,connection.enrollment.domain
+            );
+
+            connection.enrollment.domain_limit.memory_bytes=
+                detail::get(bytes,120,8);
+
+            connection.enrollment.domain_limit.cpu_threads=
+                detail::get(bytes,128,8);
+
+            connection.epoch=detail::get(bytes,136,8);
+
+            record.payload=connection;
+            break;
+        }
+
+        case 7: {
+
+            FleetReserved group{};
+
+            group.count=detail::get32(bytes,88);
+
+            for (std::size_t i=0;i<group.reservations.size();++i) {
+
+                group.reservations[i]=detail::read_ticket(
+                    bytes,92+i*56
+                );
+            }
+
+            record.payload=group;
+            break;
+        }
+
+        case 8:
+
+            record.payload=FleetPromoted{
+                detail::read_ticket(bytes,88),
+                detail::read_ticket(bytes,144)
+            };
+            break;
+
+        case 9:
+
+            record.payload=FleetStopped{
+                detail::read_ticket(bytes,88)
+            };
+            break;
+
         default:
             throw std::invalid_argument(
                 "Unknown journal record type"
@@ -558,6 +799,10 @@ public:
         return count_;
     }
 
+    fl::DurableSnapshot fleet_snapshot() const noexcept {
+        return fleet_state_;
+    }
+
     const Execution& get(const Identity& identity) const {
 
         const auto index=find(identity);
@@ -603,6 +848,14 @@ public:
             record.incarnation==incarnation_,
             "Stale or unknown controller incarnation"
         );
+
+        if (record.payload.index()>=5) {
+
+            apply_fleet(record.payload);
+
+            sequence_=record.sequence;
+            return;
+        }
 
         if (const auto* begin=
                 std::get_if<Begin>(&record.payload)) {
@@ -733,6 +986,231 @@ public:
     }
 
 private:
+
+    static fl::DurableEntry* find_entry(
+        fl::DurableSnapshot& state,
+        const fl::Id& id
+    ) noexcept {
+
+        for (std::size_t i=0;i<state.count;++i) {
+
+            if (state.entries[i].enrollment.device==id) {
+                return &state.entries[i];
+            }
+        }
+
+        return nullptr;
+    }
+
+    void apply_fleet(const Payload& payload) {
+
+        auto candidate=fleet_state_;
+
+        constexpr auto maximum_serial=
+            std::numeric_limits<std::uint64_t>::max();
+
+        if (const auto* connection=
+                std::get_if<FleetConnected>(&payload)) {
+
+            const auto& enrollment=connection->enrollment;
+
+            auto* entry=find_entry(
+                candidate,enrollment.device
+            );
+
+            if (entry) {
+
+                require(
+                    entry->enrollment==enrollment &&
+                    !entry->reservation &&
+                    entry->epoch<maximum_serial &&
+                    connection->epoch==entry->epoch+1,
+                    "Invalid durable reconnect"
+                );
+
+                entry->epoch=connection->epoch;
+                entry->connected_incarnation=incarnation_;
+
+            } else {
+
+                require(
+                    candidate.count<fl::maximum_devices &&
+                    connection->epoch==1,
+                    "Invalid first durable connection"
+                );
+
+                for (std::size_t i=0;i<candidate.count;++i) {
+
+                    const auto& prior=
+                        candidate.entries[i].enrollment;
+
+                    require(
+                        prior.domain!=enrollment.domain ||
+                        prior.domain_limit==enrollment.domain_limit,
+                        "Inconsistent durable domain limits"
+                    );
+                }
+
+                candidate.entries[candidate.count++]={
+                    enrollment,
+                    connection->epoch,
+                    incarnation_,
+                    std::nullopt
+                };
+            }
+
+        } else if (const auto* group=
+                       std::get_if<FleetReserved>(&payload)) {
+
+            require(
+                candidate.next_serial<=
+                    maximum_serial-group->count,
+                "Durable reservation serial exhausted"
+            );
+
+            std::array<
+                fl::DurableEntry*,fl::maximum_durable_group
+            > selected{};
+
+            bool same_domain=true;
+            bool distinct_domains=true;
+
+            for (std::size_t i=0;i<group->count;++i) {
+
+                const auto& ticket=group->reservations[i];
+
+                auto* entry=find_entry(
+                    candidate,ticket.owner.device
+                );
+
+                require(
+                    entry &&
+                    !entry->reservation &&
+                    entry->epoch==ticket.owner.epoch &&
+                    entry->connected_incarnation==incarnation_ &&
+                    ticket.serial==candidate.next_serial+i &&
+                    fl::fits(
+                        ticket.resources,
+                        entry->enrollment.domain_limit
+                    ),
+                    "Invalid durable reservation ownership"
+                );
+
+                for (std::size_t k=0;k<candidate.count;++k) {
+
+                    const auto& prior=candidate.entries[k];
+
+                    require(
+                        prior.enrollment.domain!=
+                            entry->enrollment.domain ||
+                        !prior.reservation,
+                        "Unresolved durable domain ownership"
+                    );
+                }
+
+                for (std::size_t k=0;k<i;++k) {
+
+                    require(
+                        selected[k]!=entry,
+                        "Duplicate durable group device"
+                    );
+
+                    const bool equal=
+                        selected[k]->enrollment.domain==
+                        entry->enrollment.domain;
+
+                    if (!equal) same_domain=false;
+                    if (equal) distinct_domains=false;
+                }
+
+                selected[i]=entry;
+            }
+
+            require(
+                same_domain || distinct_domains,
+                "Mixed durable group domains unsupported"
+            );
+
+            if (same_domain) {
+
+                fl::Resources total{};
+
+                for (std::size_t i=0;i<group->count;++i) {
+
+                    const auto& need=
+                        group->reservations[i].resources;
+
+                    total.memory_bytes+=need.memory_bytes;
+                    total.cpu_threads+=need.cpu_threads;
+                }
+
+                require(
+                    fl::fits(
+                        total,
+                        selected[0]->enrollment.domain_limit
+                    ),
+                    "Durable shared domain capacity exceeded"
+                );
+            }
+
+            // Commit the entire candidate group only after
+            // all reservations and capacities validate.
+            for (std::size_t i=0;i<group->count;++i) {
+                selected[i]->reservation=group->reservations[i];
+            }
+
+            candidate.next_serial+=group->count;
+
+        } else if (const auto* promotion=
+                       std::get_if<FleetPromoted>(&payload)) {
+
+            const auto& before=promotion->previous;
+            const auto& after=promotion->replacement;
+
+            auto* entry=find_entry(
+                candidate,before.owner.device
+            );
+
+            require(
+                entry &&
+                entry->reservation &&
+                *entry->reservation==before &&
+                entry->connected_incarnation==incarnation_ &&
+                before.allocation==fl::Allocation::standby &&
+                after.allocation==fl::Allocation::active &&
+                after.owner==before.owner &&
+                after.resources==before.resources &&
+                candidate.next_serial<maximum_serial &&
+                after.serial==candidate.next_serial,
+                "Invalid durable standby promotion"
+            );
+
+            entry->reservation=after;
+            ++candidate.next_serial;
+
+        } else {
+
+            const auto& ticket=
+                std::get<FleetStopped>(payload).reservation;
+
+            auto* entry=find_entry(
+                candidate,ticket.owner.device
+            );
+
+            require(
+                entry &&
+                entry->reservation &&
+                *entry->reservation==ticket,
+                "Invalid durable cleanup ownership"
+            );
+
+            entry->reservation.reset();
+        }
+
+        fleet_state_=candidate;
+    }
+
+    fl::DurableSnapshot fleet_state_{};
 
     std::size_t find(const Identity& identity) const noexcept {
 

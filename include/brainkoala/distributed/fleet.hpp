@@ -42,6 +42,8 @@ struct Enrollment final {
     Id device{};
     Id domain{};
     Resources domain_limit{};
+
+    bool operator==(const Enrollment&) const=default;
 };
 
 struct Offer final {
@@ -75,6 +77,53 @@ struct Reservation final {
     Allocation allocation=Allocation::active;
 
     bool operator==(const Reservation&) const=default;
+};
+
+// Persistent resource ownership is independent of
+// live connections and monotonic-clock leases.
+inline constexpr std::size_t maximum_durable_group=4;
+
+struct DurableEntry final {
+    Enrollment enrollment{};
+    std::uint64_t epoch=0;
+    std::uint64_t connected_incarnation=0;
+    std::optional<Reservation> reservation;
+};
+
+struct DurableSnapshot final {
+    std::array<DurableEntry,maximum_devices> entries{};
+    std::size_t count=0;
+    std::uint64_t next_serial=1;
+};
+
+class Persistence {
+public:
+
+    virtual ~Persistence()=default;
+
+    virtual DurableSnapshot restore(
+        std::span<const Enrollment> roster
+    )=0;
+
+    virtual bool healthy() const noexcept=0;
+
+    virtual void connected(
+        const Enrollment& enrollment,
+        const Connection& connection
+    )=0;
+
+    virtual void reserved(
+        std::span<const Reservation> reservations
+    )=0;
+
+    virtual void promoted(
+        const Reservation& previous,
+        const Reservation& replacement
+    )=0;
+
+    virtual void stopped(
+        const Reservation& reservation
+    )=0;
 };
 
 enum class State : std::size_t {
@@ -181,8 +230,10 @@ public:
 
     explicit Registry(
         std::span<const Enrollment> enrollments,
-        Tick lease_seconds=maximum_lease_seconds
-    ) : lease_seconds_(lease_seconds) {
+        Tick lease_seconds=maximum_lease_seconds,
+        Persistence* persistence=nullptr
+    ) : lease_seconds_(lease_seconds),
+        persistence_(persistence) {
 
         if (
             enrollments.empty() ||
@@ -232,6 +283,12 @@ public:
 
             records_[count_++].enrollment=enrollment;
         }
+
+        if (persistence_) {
+            restore_ownership(
+                persistence_->restore(enrollments)
+            );
+        }
     }
 
     Registry(const Registry&)=delete;
@@ -262,6 +319,17 @@ public:
             !can_renew(now)
         ) {
             return std::nullopt;
+        }
+
+        const Connection pending{
+            record->enrollment.device,
+            record->epoch+1
+        };
+
+        if (persistence_) {
+            persistence_->connected(
+                record->enrollment,pending
+            );
         }
 
         ++record->epoch;
@@ -385,9 +453,16 @@ public:
         }
 
         const Reservation reservation{
-            connection,next_serial_++,need,allocation
+            connection,next_serial_,need,allocation
         };
 
+        if (persistence_) {
+            persistence_->reserved(
+                std::span<const Reservation>(&reservation,1)
+            );
+        }
+
+        ++next_serial_;
         record->reservation=reservation;
 
         return reservation;
@@ -415,6 +490,7 @@ public:
         if (
             count<2 ||
             count>maximum_devices ||
+            (persistence_ && count>maximum_durable_group) ||
             needs.size()!=count ||
             (!roles.empty() && roles.size()!=count) ||
             (
@@ -500,6 +576,12 @@ public:
             });
         }
 
+        if (persistence_) {
+            persistence_->reserved(
+                std::span<const Reservation>(result)
+            );
+        }
+
         for (std::size_t i=0;i<count;++i) {
             selected[i]->reservation=result[i];
         }
@@ -537,11 +619,16 @@ public:
 
         const Reservation active{
             standby.owner,
-            next_serial_++,
+            next_serial_,
             standby.resources,
             Allocation::active
         };
 
+        if (persistence_) {
+            persistence_->promoted(standby,active);
+        }
+
+        ++next_serial_;
         record->reservation=active;
 
         return active;
@@ -572,6 +659,7 @@ public:
         if (
             count<2 ||
             count>maximum_devices ||
+            (persistence_ && count>maximum_durable_group) ||
             heartbeat_sequences.size()!=count ||
             needs.size()!=count ||
             roles.size()!=count ||
@@ -629,6 +717,12 @@ public:
             });
         }
 
+        if (persistence_) {
+            persistence_->reserved(
+                std::span<const Reservation>(result)
+            );
+        }
+
         for (std::size_t i=0;i<count;++i) {
             selected[i]->reservation=result[i];
         }
@@ -647,6 +741,8 @@ public:
 
         const std::lock_guard lock(mutex_);
 
+        require_healthy();
+
         auto* record=find(reservation.owner.device);
 
         if (
@@ -655,6 +751,10 @@ public:
             *record->reservation!=reservation
         ) {
             return false;
+        }
+
+        if (persistence_) {
+            persistence_->stopped(reservation);
         }
 
         record->reservation.reset();
@@ -801,7 +901,81 @@ private:
         total.cpu_threads+=value.cpu_threads;
     }
 
+    void require_healthy() const {
+
+        if (persistence_ && !persistence_->healthy()) {
+            throw std::runtime_error(
+                "Durable fleet ownership requires recovery"
+            );
+        }
+    }
+
+    void restore_ownership(const DurableSnapshot& recovered) {
+
+        require_healthy();
+
+        if (
+            recovered.count>count_ ||
+            recovered.next_serial==0
+        ) {
+            throw std::invalid_argument(
+                "Invalid recovered fleet ownership"
+            );
+        }
+
+        for (std::size_t i=0;i<recovered.count;++i) {
+
+            const auto& entry=recovered.entries[i];
+
+            auto* record=find(entry.enrollment.device);
+
+            if (
+                !record ||
+                record->enrollment!=entry.enrollment ||
+                record->epoch!=0 ||
+                entry.epoch==0 ||
+                entry.connected_incarnation==0
+            ) {
+                throw std::invalid_argument(
+                    "Durable enrollment identity mismatch"
+                );
+            }
+
+            if (entry.reservation) {
+
+                const auto& ticket=*entry.reservation;
+
+                if (
+                    ticket.owner.device!=entry.enrollment.device ||
+                    ticket.owner.epoch!=entry.epoch ||
+                    ticket.serial==0 ||
+                    ticket.serial>=recovered.next_serial ||
+                    !positive(ticket.resources) ||
+                    !fits(ticket.resources,entry.enrollment.domain_limit) ||
+                    (
+                        ticket.allocation!=Allocation::active &&
+                        ticket.allocation!=Allocation::standby
+                    )
+                ) {
+                    throw std::invalid_argument(
+                        "Invalid recovered reservation"
+                    );
+                }
+            }
+
+            record->epoch=entry.epoch;
+            record->reservation=entry.reservation;
+
+            // Do not restore offers, connections, heartbeat
+            // sequences, policy revisions or lease deadlines.
+        }
+
+        next_serial_=recovered.next_serial;
+    }
+
     void advance(Tick now) {
+
+        require_healthy();
 
         if (now<last_tick_) {
             throw std::invalid_argument(
@@ -937,6 +1111,7 @@ private:
     }
 
     const Tick lease_seconds_;
+    Persistence* persistence_;
 
     std::mutex mutex_;
 

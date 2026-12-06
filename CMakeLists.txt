@@ -1120,3 +1120,36 @@ if(BRAINKOALA_ENABLE_TLS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endif()
 
 endif()
+
+if(BRAINKOALA_ENABLE_TLS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BUILD_TESTING)
+
+    add_executable(
+        brainkoala_durable_fleet_tests
+        tests/durable_fleet_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_durable_fleet_tests PRIVATE
+        brainkoala_execution_store
+        Threads::Threads
+    )
+
+    bk_strict_warnings(brainkoala_durable_fleet_tests)
+
+    foreach(case group recovery promotion partial enrollment interleave codec)
+
+        add_test(
+            NAME distributed.durable-fleet.${case}
+            COMMAND brainkoala_durable_fleet_tests ${case}
+        )
+
+        set_tests_properties(
+            distributed.durable-fleet.${case}
+            PROPERTIES
+            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+            TIMEOUT 30
+        )
+
+    endforeach()
+
+endif()

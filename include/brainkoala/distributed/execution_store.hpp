@@ -428,6 +428,18 @@ public:
     Store(const Store&)=delete;
     Store& operator=(const Store&)=delete;
 
+    // A Store may own at most one live fleet registry.
+    // Reconstruct a new Store to change its registry owner.
+    void claim_fleet() {
+
+        detail::require(
+            !poisoned_ && !fleet_claimed_,
+            "Execution store fleet ownership already claimed or unhealthy"
+        );
+
+        fleet_claimed_=true;
+    }
+
     bool poisoned() const noexcept {
         return poisoned_;
     }
@@ -580,6 +592,7 @@ private:
     Digest last_digest_{};
 
     bool poisoned_=false;
+    bool fleet_claimed_=false;
 };
 
 } // namespace brainkoala::distributed::execution_store
