@@ -810,3 +810,65 @@ if(BUILD_TESTING)
     )
 
 endif()
+
+if(BUILD_TESTING)
+
+    add_executable(
+        brainkoala_resident_wire_tests
+        tests/resident_wire_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_resident_wire_tests PRIVATE
+        brainkoala_protocol
+        Threads::Threads
+    )
+
+    bk_strict_warnings(brainkoala_resident_wire_tests)
+
+    add_test(
+        NAME distributed.resident-wire
+        COMMAND brainkoala_resident_wire_tests
+    )
+
+endif()
+
+if(BRAINKOALA_ENABLE_TLS)
+
+    add_executable(
+        bk_resident_worker
+        src/distributed/fleet_worker.cpp
+    )
+
+    target_compile_definitions(
+        bk_resident_worker PRIVATE
+        BRAINKOALA_RESIDENT_WORKER=1
+    )
+
+    target_link_libraries(
+        bk_resident_worker PRIVATE
+        brainkoala_transport
+        brainkoala_core
+        Threads::Threads
+    )
+
+    bk_strict_warnings(bk_resident_worker)
+
+    if(BUILD_TESTING)
+
+        add_executable(
+            bk_resident_fleet_tests
+            tests/resident_fleet.cpp
+        )
+
+        target_link_libraries(
+            bk_resident_fleet_tests PRIVATE
+            brainkoala_transport
+            Threads::Threads
+        )
+
+        bk_strict_warnings(bk_resident_fleet_tests)
+
+    endif()
+
+endif()

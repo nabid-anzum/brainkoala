@@ -362,6 +362,40 @@ public:
         }
     }
 
+
+    // Private serialized protocol extension. No operation
+    // can outlive the current authenticated fleet lease.
+    template<class Function>
+    auto resident_operation(Function&& action) {
+
+        check(bool(channel_),"Missing live fleet channel");
+
+        const auto current=view(
+            registry_,connection_.device
+        );
+
+        check(
+            current.fresh &&
+            current.epoch==connection_.epoch,
+            "Obsolete resident fleet connection"
+        );
+
+        const auto deadline=std::min(
+            deadline_for(current.lease_until),
+            tr::Clock::now()+8s
+        );
+
+        try {
+
+            return action(*channel_,deadline);
+
+        } catch (...) {
+
+            close();
+            throw;
+        }
+    }
+
     void finish() {
 
         check(bool(channel_),"Missing live fleet channel");

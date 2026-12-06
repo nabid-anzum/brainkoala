@@ -11,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <vector>
 
 namespace brainkoala::distributed::fleet {
 
@@ -365,6 +366,103 @@ public:
         record->reservation=reservation;
 
         return reservation;
+    }
+
+
+    // Explicit atomic group allocation within ONE trusted
+    // shared hardware domain. Ordinary reserve() remains
+    // exclusive. A group never sums overlapping offers.
+    //
+    // CPU fields represent reserved logical thread slots,
+    // not measured CPU throughput or CPU-equivalent quota.
+    std::optional<std::vector<Reservation>> reserve_group(
+        std::span<const Connection> connections,
+        std::span<const Resources> needs,
+        Tick now
+    ) {
+        const std::lock_guard lock(mutex_);
+        advance(now);
+
+        const auto count=connections.size();
+
+        if (
+            count<2 ||
+            count>maximum_devices ||
+            needs.size()!=count ||
+            next_serial_>
+                std::numeric_limits<std::uint64_t>::max()-count
+        ) {
+            return std::nullopt;
+        }
+
+        std::array<Record*,maximum_devices> selected{};
+        Resources total{};
+        Resources shared{maximum_memory,maximum_threads};
+        Id domain{};
+
+        for (std::size_t i=0;i<count;++i) {
+            auto* record=find(connections[i].device);
+
+            if (
+                !matches(record,connections[i]) ||
+                !positive(needs[i]) ||
+                !fits(needs[i],schedulable(*record,now))
+            ) {
+                return std::nullopt;
+            }
+
+            if (i==0) {
+                domain=record->enrollment.domain;
+            }
+
+            if (record->enrollment.domain!=domain) {
+                return std::nullopt;
+            }
+
+            for (std::size_t j=0;j<i;++j) {
+                if (selected[j]==record) {
+                    return std::nullopt;
+                }
+            }
+
+            selected[i]=record;
+
+            shared=minimum(
+                shared,
+                minimum(
+                    record->offer.available,
+                    record->enrollment.domain_limit
+                )
+            );
+
+            add(total,needs[i]);
+        }
+
+        if (!fits(total,shared)) {
+            return std::nullopt;
+        }
+
+        // Complete all potentially allocating operations
+        // before mutating any registry reservation.
+        std::vector<Reservation> result;
+        result.reserve(count);
+
+        for (std::size_t i=0;i<count;++i) {
+            result.push_back({
+                connections[i],
+                next_serial_+i,
+                needs[i],
+                Allocation::active
+            });
+        }
+
+        for (std::size_t i=0;i<count;++i) {
+            selected[i]->reservation=result[i];
+        }
+
+        next_serial_+=count;
+
+        return result;
     }
 
     // Only the trusted execution supervisor may call this

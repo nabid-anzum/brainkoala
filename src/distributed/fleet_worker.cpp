@@ -1,4 +1,7 @@
 #include "fleet_control_runtime.hpp"
+#ifdef BRAINKOALA_RESIDENT_WORKER
+#include "resident_runtime.hpp"
+#endif
 
 namespace fr=brainkoala::distributed::fleet_runtime;
 namespace fc=brainkoala::distributed::fleet_control;
@@ -116,11 +119,41 @@ int main(int argc,char** argv) {
 
         std::uint64_t sequence=0;
 
+#ifdef BRAINKOALA_RESIDENT_WORKER
+        brainkoala::distributed::resident_runtime::Executor
+            executor(device,epoch,model,argv[4]);
+#endif
+
         for (;;) {
+
+#ifdef BRAINKOALA_RESIDENT_WORKER
+
+            fc::Record raw{};
+
+            channel.read_wire_exact(raw,expiry);
+
+            if (
+                brainkoala::distributed::resident_wire
+                    ::is_command(raw)
+            ) {
+
+                executor.process(
+                    channel,raw,
+                    std::min(expiry,tr::Clock::now()+8s)
+                );
+
+                continue;
+            }
+
+            const auto message=fc::decode(raw);
+
+#else
 
             const auto message=fr::receive(
                 channel,expiry
             );
+
+#endif
 
             fr::check(
                 sequence<
@@ -137,7 +170,22 @@ int main(int argc,char** argv) {
                 expiry,received+3s
             );
 
+#ifdef BRAINKOALA_RESIDENT_WORKER
+
+            executor.ensure_live(expiry);
+
+#endif
+
             if (message.kind==fc::Kind::stop) {
+
+#ifdef BRAINKOALA_RESIDENT_WORKER
+
+                fr::check(
+                    !executor.loaded(),
+                    "Unload resident weights before stopping"
+                );
+
+#endif
 
                 fr::send(
                     channel,
