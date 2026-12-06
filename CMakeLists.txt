@@ -936,3 +936,24 @@ if(BRAINKOALA_ENABLE_TLS AND BUILD_TESTING)
     bk_strict_warnings(bk_resident_inflight_fault_worker)
 
 endif()
+
+if(BUILD_TESTING)
+
+    add_executable(
+        brainkoala_resident_generation_tests
+        tests/resident_generation_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_resident_generation_tests PRIVATE
+        brainkoala_core
+    )
+
+    bk_strict_warnings(brainkoala_resident_generation_tests)
+
+    add_test(
+        NAME distributed.resident-generation
+        COMMAND brainkoala_resident_generation_tests
+    )
+
+endif()

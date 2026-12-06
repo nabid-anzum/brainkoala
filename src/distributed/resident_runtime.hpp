@@ -347,7 +347,12 @@ private:
         if (
             command.request[0]!=std::byte{1} ||
             command.session[0]!=std::byte{101} ||
-            command.argument!=2 ||
+            std::to_string(command.argument)!=
+                (
+                    std::getenv("BK_TEST_RESIDENT_POSITION")
+                        ? std::getenv("BK_TEST_RESIDENT_POSITION")
+                        : "2"
+                ) ||
             command.extra!=1 ||
             device_[0]!=static_cast<std::byte>(stage_+1)
         ) {

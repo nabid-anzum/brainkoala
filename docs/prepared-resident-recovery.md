@@ -76,3 +76,38 @@ volatile journals. Production remote cleanup proof,
 controller crash recovery, durable exactly-once records,
 streaming output and credit settlement remain separate
 requirements.
+
+## Native resident conversation generation
+
+The reusable resident_generation.hpp component maintains
+bounded output tokens, input usage, committed positions,
+pending logits and an explicit per-session sampler state.
+
+The controller samples using a trial copy of the RNG.
+It commits the selected token and trial RNG state only
+after successful completion of the full remote pipeline.
+
+Native prompts are tokenized with the existing C++ BPE
+tokenizer. Prefill is performed in bounded eight-position
+chunks. Two sessions share resident immutable weights
+but retain independent KV caches, replay histories and
+generation state.
+
+The private controller interleaves serialized token
+operations. Token-boundary cancellation closes only the
+selected remote session and retains its committed output.
+
+Acceptance compares greedy generation with previously
+verified reference conversations and seeded probabilistic
+generation with a paired no-failure execution.
+
+No reference outputs are available to the inference
+controller during execution.
+
+The test-only worker accepts a private fault position
+setting. The ordinary worker excludes that hook.
+
+This does not yet implement public browser sessions,
+durable multi-turn history, simultaneous compute kernels,
+durable output delivery, contribution credit settlement,
+production remote cleanup proof or physical-device tests.

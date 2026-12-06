@@ -1,4 +1,6 @@
 #include "brainkoala/distributed/resident_replay.hpp"
+#include "brainkoala/distributed/resident_generation.hpp"
+#include "brainkoala/core/tokenizer.hpp"
 #include <openssl/evp.h>
 
 #include "../src/distributed/fleet_control_runtime.hpp"
@@ -157,6 +159,77 @@ struct Remote final {
 };
 
 namespace replay=brainkoala::distributed::resident_replay;
+namespace rg=brainkoala::distributed::resident_generation;
+
+std::vector<std::uint32_t> read_chat_prompt(
+    const bc::ByteLevelTokenizer& tokenizer,
+    const fs::path& path
+) {
+
+    std::ifstream input(path,std::ios::binary);
+
+    fr::check(bool(input),"Cannot open private chat prompt");
+
+    const auto line=[&] {
+
+        std::string result;
+
+        for (;;) {
+
+            const auto value=input.get();
+
+            fr::check(
+                value!=std::char_traits<char>::eof(),
+                "Incomplete chat prompt"
+            );
+
+            if (value=='\n') return result;
+
+            fr::check(
+                value!=0 && result.size()<8192,
+                "Invalid private chat prompt"
+            );
+
+            result.push_back(static_cast<char>(value));
+        }
+    };
+
+    const auto system=line();
+    const auto user=line();
+
+    fr::check(
+        !user.empty() &&
+        input.peek()==std::char_traits<char>::eof(),
+        "Invalid private chat input"
+    );
+
+    std::vector<bc::ChatMessage> messages;
+
+    if (!system.empty()) {
+        messages.push_back({"system",system});
+    }
+
+    messages.push_back({"user",user});
+
+    return tokenizer.encode_chat(messages,127);
+}
+
+std::string response_hex(std::string_view value) {
+
+    constexpr char digits[]="0123456789abcdef";
+
+    std::string result;
+
+    result.reserve(value.size()*2);
+
+    for (unsigned char byte:value) {
+        result.push_back(digits[byte>>4]);
+        result.push_back(digits[byte&15]);
+    }
+
+    return result;
+}
+
 
 bp::Binding logical_binding(
     const Session& session,
@@ -238,7 +311,66 @@ int main(int argc,char** argv) {
             argv[1],argv[2],argv[3],argv[4],argv[5]
         };
 
-        const std::string scenario=argv[6];
+        const std::string requested=argv[6];
+
+        const bool chat_mode=requested.starts_with("chat-");
+
+        const bool sampled=
+            requested=="chat-sampled" ||
+            requested=="chat-sampled-after-2";
+
+        const bool cancel_chat=
+            requested=="chat-cancel-before-0";
+
+        std::string scenario=requested;
+
+        if (chat_mode) {
+
+            if (
+                requested=="chat-normal" ||
+                requested=="chat-sampled"
+            ) {
+                scenario="normal";
+            } else if (requested=="chat-after-1") {
+                scenario="after-1";
+            } else if (cancel_chat) {
+                scenario="before-0";
+            } else if (requested=="chat-sampled-after-2") {
+                scenario="after-2";
+            } else {
+                throw std::invalid_argument(
+                    "Unknown chat recovery scenario"
+                );
+            }
+        }
+
+        std::optional<bc::ByteLevelTokenizer> tokenizer;
+
+        std::array<std::vector<std::uint32_t>,2> prompts;
+
+        if (chat_mode) {
+
+            tokenizer.emplace(
+                "/assets/tokenizer.json",
+                "/assets/tokenizer_config.json",
+                49152
+            );
+
+            prompts[0]=read_chat_prompt(
+                *tokenizer,"/inputs/case0.txt"
+            );
+
+            prompts[1]=read_chat_prompt(
+                *tokenizer,"/inputs/case1.txt"
+            );
+
+            fr::check(
+                prompts[0].size()==41 &&
+                prompts[1].size()==27 &&
+                tokenizer->eos_token_id()==2,
+                "Unexpected reference chat input"
+            );
+        }
 
         const bool insufficient=scenario=="insufficient";
 
@@ -737,11 +869,19 @@ int main(int argc,char** argv) {
                 << "HEALTHY_PARTITIONS_NOT_REPLAYED: PASSED\n";
         };
 
-        const auto execute=[&](
+        const auto execute_batch=[&](
             Live& live,
-            std::uint32_t token,
-            std::ofstream& output
-        ) {
+            std::span<const std::uint32_t> tokens,
+            std::ofstream* output
+        ) -> bc::Tensor {
+
+            fr::check(
+                live.opened &&
+                !tokens.empty() &&
+                tokens.size()<=8 &&
+                tokens.size()<=128-live.committed,
+                "Invalid resident pipeline batch"
+            );
 
             const auto position=live.committed;
 
@@ -759,10 +899,8 @@ int main(int argc,char** argv) {
 
                 if (stage==0) {
 
-                    const std::array<std::uint32_t,1> ids{token};
-
                     pending[stage]=bp::Frame::make_tokens(
-                        binding,position,ids,rw::limits,buffers
+                        binding,position,tokens,rw::limits,buffers
                     );
 
                 } else {
@@ -858,7 +996,7 @@ int main(int argc,char** argv) {
 
             fr::check(
                 activation &&
-                activation->values().size()==49152,
+                activation->values().size()==tokens.size()*49152,
                 "Invalid final model output"
             );
 
@@ -879,23 +1017,51 @@ int main(int argc,char** argv) {
                 );
             }
 
-            output.write(
-                reinterpret_cast<const char*>(
-                    activation->values().data()
-                ),
-                static_cast<std::streamsize>(
-                    activation->values().size()*sizeof(float)
-                )
-            );
+            if (output) {
 
-            fr::check(bool(output),"Logical output write failed");
+                output->write(
+                    reinterpret_cast<const char*>(
+                        activation->values().data()
+                    ),
+                    static_cast<std::streamsize>(
+                        activation->values().size()*sizeof(float)
+                    )
+                );
 
-            ++live.committed;
+                fr::check(
+                    bool(*output),"Logical output write failed"
+                );
+            }
+
+            live.committed+=
+                static_cast<std::uint32_t>(tokens.size());
 
             std::cout
-                << "COMMIT session=" << live.identity
+                << "COMMIT_BATCH session=" << live.identity
                 << " position=" << position
+                << " rows=" << tokens.size()
                 << std::endl;
+
+            for (std::size_t row=0;row<tokens.size();++row) {
+
+                std::cout
+                    << "COMMIT session=" << live.identity
+                    << " position=" << position+row
+                    << std::endl;
+            }
+
+            return std::move(*activation);
+        };
+
+        const auto execute=[&](
+            Live& live,
+            std::uint32_t token,
+            std::ofstream& output
+        ) {
+
+            const std::array<std::uint32_t,1> ids{token};
+
+            (void)execute_batch(live,ids,&output);
         };
 
         const auto close=[&](Live& live) {
@@ -925,77 +1091,302 @@ int main(int argc,char** argv) {
             live.opened=false;
         };
 
-        std::ofstream a_file(
-            cfg.output/"a.f32",std::ios::binary
-        );
+        if (chat_mode) {
 
-        std::ofstream b_file(
-            cfg.output/"b.f32",std::ios::binary
-        );
+            const bc::SamplingConfig sampling=
+                sampled
+                    ? bc::SamplingConfig{0.8,8,1.0}
+                    : bc::SamplingConfig{};
 
-        std::ofstream c_file(
-            cfg.output/"c.f32",std::ios::binary
-        );
+            const std::size_t maximum=sampled ? 6 : 24;
 
-        fr::check(
-            bool(a_file) && bool(b_file) && bool(c_file),
-            "Cannot create recovery output"
-        );
+            rg::Session first(
+                buffers,sampling,sampled ? 7 : 0,
+                maximum,tokenizer->eos_token_id()
+            );
 
-        const std::array<std::uint32_t,8> a_tokens{
-            1,42,42,123,49151,7,198,123
-        };
+            rg::Session second(
+                buffers,sampling,sampled ? 19 : 0,
+                maximum,tokenizer->eos_token_id()
+            );
 
-        const std::array<std::uint32_t,3> b_tokens{
-            1,42,123
-        };
+            const std::array<Live*,2> live{&a,&b};
+
+            const std::array<rg::Session*,2> generation{
+                &first,&second
+            };
+
+            open(a);
+            open(b);
+
+            // Match the independently accepted prefill
+            // chunk sizes rather than changing numerical
+            // execution during this recovery milestone.
+            for (std::size_t i=0;i<2;++i) {
+
+                std::cout
+                    << "CHAT_INPUT session=" << i+1;
+
+                for (auto token:prompts[i]) {
+                    std::cout << ' ' << token;
+                }
+
+                std::cout << std::endl;
+
+                std::optional<bc::Tensor> logits;
+
+                const std::span<const std::uint32_t> prompt(
+                    prompts[i]
+                );
+
+                for (
+                    std::size_t pos=0;
+                    pos<prompt.size();
+                    pos+=8
+                ) {
+
+                    const auto rows=std::min(
+                        std::size_t{8},prompt.size()-pos
+                    );
+
+                    logits.emplace(
+                        execute_batch(
+                            *live[i],
+                            prompt.subspan(pos,rows),
+                            nullptr
+                        )
+                    );
+                }
+
+                fr::check(
+                    logits.has_value(),
+                    "Missing completed prefill"
+                );
+
+                generation[i]->prime(
+                    prompt.size(),std::move(*logits)
+                );
+            }
+
+            std::cout
+                << "TWO_NATIVE_CHAT_SESSIONS_READY: PASSED"
+                << std::endl;
+
+            // Interleave token operations on the same
+            // resident weights and separate session caches.
+            while (first.ready() || second.ready()) {
+
+                for (std::size_t i=0;i<2;++i) {
+
+                    auto& current=*generation[i];
+
+                    if (!current.ready()) continue;
+
+                    const auto before=current.sampler_state();
+
+                    const auto count=current.output().size();
+
+                    const auto position=current.position();
+
+                    const auto event=current.next(
+                        [&](std::span<const std::uint32_t> ids) {
+
+                            auto result=execute_batch(
+                                *live[i],ids,nullptr
+                            );
+
+                            fr::check(
+                                current.sampler_state()==before &&
+                                current.output().size()==count &&
+                                current.position()==position,
+                                "Premature generation commitment"
+                            );
+
+                            return result;
+                        }
+                    );
+
+                    fr::check(
+                        current.position()==live[i]->committed &&
+                        current.output().size()==count+1 &&
+                        event.index==count &&
+                        event.position==position,
+                        "Generation and pipeline progress diverged"
+                    );
+
+                    std::cout
+                        << "CHAT_TOKEN session=" << i+1
+                        << " index=" << event.index
+                        << " position=" << event.position
+                        << " token=" << event.token
+                        << " before=" << event.sampler_before
+                        << " after=" << event.sampler_after
+                        << std::endl;
+
+                    if (
+                        cancel_chat &&
+                        i==0 &&
+                        current.output().size()==3
+                    ) {
+
+                        fr::check(
+                            promoted && second.ready(),
+                            "Cancellation isolation fixture failed"
+                        );
+
+                        current.cancel();
+
+                        std::cout
+                            << "CHAT_CANCEL session=1 output=3"
+                            << std::endl;
+                    }
+
+                    if (!current.ready()) {
+
+                        close(*live[i]);
+
+                        std::cout
+                            << "CHAT_SESSION_CLOSED session=" << i+1
+                            << " stop=" << current.status()
+                            << std::endl;
+                    }
+                }
+            }
+
+            fr::check(
+                promoted==fault &&
+                !a.opened &&
+                !b.opened,
+                "Native chat recovery or cleanup incomplete"
+            );
+
+            if (cancel_chat) {
+
+                fr::check(
+                    first.status()=="cancelled" &&
+                    first.output().size()==3 &&
+                    second.status()=="eos",
+                    "Independent cancellation failed"
+                );
+
+                std::cout
+                    << "NATIVE_CHAT_CANCELLATION_ISOLATION: PASSED\n";
+            }
+
+            for (std::size_t i=0;i<2;++i) {
+
+                const auto& current=*generation[i];
+
+                std::cout
+                    << "CHAT_OUTPUT session=" << i+1;
+
+                for (auto token:current.output()) {
+                    std::cout << ' ' << token;
+                }
+
+                std::cout << '\n';
+
+                const auto response=tokenizer->decode(
+                    current.output(),true
+                );
+
+                std::cout
+                    << "CHAT_RESULT session=" << i+1
+                    << " stop=" << current.status()
+                    << " input=" << current.input_count()
+                    << " output=" << current.output().size()
+                    << " position=" << current.position()
+                    << " sampler=" << current.sampler_state()
+                    << " response_hex=" << response_hex(response)
+                    << std::endl;
+            }
+
+            std::cout
+                << "NATIVE_RESIDENT_CHAT: PASSED"
+                << std::endl;
+        } else {
+            std::ofstream a_file(
+                cfg.output/"a.f32",std::ios::binary
+            );
+
+            std::ofstream b_file(
+                cfg.output/"b.f32",std::ios::binary
+            );
+
+            std::ofstream c_file(
+                cfg.output/"c.f32",std::ios::binary
+            );
+
+            fr::check(
+                bool(a_file) && bool(b_file) && bool(c_file),
+                "Cannot create recovery output"
+            );
+
+            const std::array<std::uint32_t,8> a_tokens{
+                1,42,42,123,49151,7,198,123
+            };
+
+            const std::array<std::uint32_t,3> b_tokens{
+                1,42,123
+            };
 
 
-        open(a);
-        open(b);
+            open(a);
+            open(b);
 
-        for (std::size_t i=0;i<2;++i) {
+            for (std::size_t i=0;i<2;++i) {
 
-            execute(a,a_tokens[i],a_file);
-            execute(b,b_tokens[i],b_file);
+                execute(a,a_tokens[i],a_file);
+                execute(b,b_tokens[i],b_file);
+            }
+
+            if (fault && !inflight) {
+
+                // Inject an actual abrupt process disconnect.
+                // No host process outside this test is signalled.
+                remotes[spare_stage].child->disconnect();
+            }
+
+            // Detect failure from the real authenticated
+            // connection at a committed execution boundary.
+            const auto lost=scan();
+
+            if (lost) recover(*lost);
+
+            execute(a,a_tokens[2],a_file);
+
+            fr::check(
+                promoted==fault,
+                "Unexpected failure or missing recovery"
+            );
+            execute(b,b_tokens[2],b_file);
+
+            close(b);
+
+            for (std::size_t i=3;i<a_tokens.size();++i) {
+                execute(a,a_tokens[i],a_file);
+            }
+
+            close(a);
+
+            open(c);
+
+            for (const auto token:a_tokens) {
+                execute(c,token,c_file);
+            }
+
+            close(c);
+
+            a_file.close();
+            b_file.close();
+            c_file.close();
+
+            fr::check(
+                bool(a_file) && bool(b_file) && bool(c_file),
+                "Recovery output close failed"
+            );
         }
 
-        if (fault && !inflight) {
-
-            // Inject an actual abrupt process disconnect.
-            // No host process outside this test is signalled.
-            remotes[spare_stage].child->disconnect();
-        }
-
-        // Detect failure from the real authenticated
-        // connection at a committed execution boundary.
-        const auto lost=scan();
-
-        if (lost) recover(*lost);
-
-        execute(a,a_tokens[2],a_file);
-
-        fr::check(
-            promoted==fault,
-            "Unexpected failure or missing recovery"
-        );
-        execute(b,b_tokens[2],b_file);
-
-        close(b);
-
-        for (std::size_t i=3;i<a_tokens.size();++i) {
-            execute(a,a_tokens[i],a_file);
-        }
-
-        close(a);
-
-        open(c);
-
-        for (const auto token:a_tokens) {
-            execute(c,token,c_file);
-        }
-
-        close(c);
 
         for (std::size_t stage=0;stage<3;++stage) {
 
@@ -1010,14 +1401,7 @@ int main(int argc,char** argv) {
             "Recovery journal or controller buffers leaked"
         );
 
-        a_file.close();
-        b_file.close();
-        c_file.close();
 
-        fr::check(
-            bool(a_file) && bool(b_file) && bool(c_file),
-            "Recovery output close failed"
-        );
 
         for (std::size_t i=0;i<4;++i) {
 
