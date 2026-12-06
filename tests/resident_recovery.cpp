@@ -4,6 +4,9 @@
 #include <openssl/evp.h>
 
 #include "../src/distributed/fleet_control_runtime.hpp"
+#include "../src/distributed/link_probe_runtime.hpp"
+
+#include <cstdlib>
 #include "../src/distributed/private_supervisor.hpp"
 
 #include "brainkoala/distributed/resident_wire.hpp"
@@ -531,6 +534,215 @@ int main(int argc,char** argv) {
             pulse_all();
         }
 
+
+        namespace lp=
+            brainkoala::distributed::link_probe;
+
+        namespace lpr=
+            brainkoala::distributed::link_probe_runtime;
+
+        namespace pl=
+            brainkoala::distributed::placement;
+
+        const auto* measurement_setting=
+            std::getenv("BK_PRIVATE_LINK_TEST");
+
+        const std::string measurement_mode=
+            measurement_setting
+                ? measurement_setting
+                : "none";
+
+        fr::check(
+            measurement_mode=="none" ||
+            measurement_mode=="measure" ||
+            measurement_mode=="replay" ||
+            measurement_mode=="withdraw",
+            "Invalid private measurement scenario"
+        );
+
+        const bool measuring=
+            measurement_mode!="none";
+
+        if (measuring) {
+
+            for (std::size_t worker=0;worker<4;++worker) {
+
+                std::array<pl::Probe,5> samples{};
+
+                std::uint64_t next_sequence=1;
+
+                for (
+                    std::size_t i=0;
+                    i<samples.size();
+                    ++i
+                ) {
+
+                    pulse_all();
+
+                    samples[i]=lpr::sample(
+                        *remotes[worker].peer,
+                        pin,next_sequence
+                    );
+
+                    const auto& sample=samples[i];
+
+                    std::cout
+                        << "LINK_SAMPLE worker=" << worker
+                        << " epoch=" << connections[worker].epoch
+                        << " sample=" << i+1
+                        << " rtt_us=" << sample.round_trip_us
+                        << " upload_bytes=" << sample.upload_bytes
+                        << " upload_us=" << sample.upload_us
+                        << " download_bytes=" << sample.download_bytes
+                        << " download_us=" << sample.download_us
+                        << std::endl;
+                }
+
+                const auto link=pl::summarize(samples);
+
+                fr::check(
+                    link.has_value() &&
+                    next_sequence==16,
+                    "Live measurement aggregation failed"
+                );
+
+                pl::Profile profile{};
+
+                profile.owner=connections[worker];
+                profile.model=pin;
+                profile.measured_at=fr::tick();
+                profile.link=*link;
+
+                // No fabricated compute benchmark.
+                // Per-stage compute fields remain unset.
+                std::cout
+                    << "LINK_SUMMARY worker=" << worker
+                    << " epoch=" << profile.owner.epoch
+                    << " measured_at=" << profile.measured_at
+                    << " attempts=" << link->attempts
+                    << " successful=" << link->successful
+                    << " p95_us=" << link->round_trip_p95_us
+                    << " jitter_us=" << link->jitter_us
+                    << " upload_Bps=" << link->upload_bytes_per_second
+                    << " download_Bps=" << link->download_bytes_per_second
+                    << " model=" << cfg.model
+                    << std::endl;
+            }
+
+            pulse_all();
+
+            const auto before=registry.snapshot(
+                fr::tick()
+            );
+
+            fr::check(
+                before.fresh_connections==4 &&
+                before.schedulable_domains==1 &&
+                before.outstanding_reservations==0,
+                "Incorrect measurement capacity accounting"
+            );
+
+            std::cout
+                << "LIVE_MEASUREMENT_DOMAIN_COUNT: 1"
+                << std::endl;
+
+            if (
+                measurement_mode=="replay" ||
+                measurement_mode=="withdraw"
+            ) {
+
+                const bool withdrawn=
+                    measurement_mode=="withdraw";
+
+                if (withdrawn) {
+
+                    policy(
+                        cfg,0,false,
+                        reservations_needed[0].memory_bytes
+                    );
+                }
+
+                bool rejected=false;
+
+                try {
+
+                    remotes[0].peer->resident_operation(
+                        [&](tr::TlsChannel& channel,
+                            tr::Deadline deadline) {
+
+                            // Sequence 1 is obsolete.
+                            // Sequence 16 is valid but must
+                            // fail after consent withdrawal.
+                            channel.write_wire(
+                                lp::encode(
+                                    connections[0],pin,
+                                    withdrawn ? 16 : 1
+                                ),
+                                deadline
+                            );
+
+                            lp::Record reply{};
+
+                            channel.read_wire_exact(
+                                reply,deadline
+                            );
+
+                            return true;
+                        }
+                    );
+
+                } catch (const tr::Error&) {
+                    rejected=true;
+                }
+
+                fr::check(
+                    rejected,
+                    "Forbidden live measurement accepted"
+                );
+
+                wait_child(*remotes[0].child,1);
+
+                remotes[0].peer.reset();
+
+                for (
+                    std::size_t i=1;i<4;++i
+                ) {
+
+                    remotes[i].peer->finish();
+
+                    wait_child(*remotes[i].child,0);
+
+                    remotes[i].peer.reset();
+                }
+
+                const auto final=registry.snapshot(
+                    fr::tick()
+                );
+
+                fr::check(
+                    final.fresh_connections==0 &&
+                    final.outstanding_reservations==0,
+                    "Rejected probe leaked live resources"
+                );
+
+                std::cout
+                    << (
+                        withdrawn
+                            ? "LIVE_PROBE_CONSENT_WITHDRAWAL: PASSED\n"
+                            : "LIVE_PROBE_REPLAY_REJECTION: PASSED\n"
+                    )
+                    << "NO_MODEL_LOAD_ON_REJECTED_PROBE: PASSED\n"
+                    << "ALL_RECOVERY_CHILDREN_REAPED: PASSED\n"
+                    << "ALL_RECOVERY_RESERVATIONS_RELEASED: PASSED\n";
+
+                return 0;
+            }
+
+            std::cout
+                << "AUTHENTICATED_LINK_MEASUREMENTS: PASSED"
+                << std::endl;
+        }
+
         const auto group=registry.reserve_group(
             connections,reservations_needed,fr::tick(),roles
         );
@@ -693,6 +905,9 @@ int main(int argc,char** argv) {
                         retained,binding,buffers
                     );
 
+                    const auto service_started=
+                        tr::Clock::now();
+
                     channel.write_wire(rw::encode(command),deadline);
 
                     channel.send(*input,deadline);
@@ -737,6 +952,19 @@ int main(int argc,char** argv) {
                     );
 
                     remotes[worker].used=reply.used;
+
+                    if (measuring) {
+
+                        std::cout
+                            << "PARTITION_SERVICE worker=" << worker
+                            << " stage=" << stage
+                            << " serial=" << command.serial
+                            << " position=" << command.argument
+                            << " rows=" << command.extra
+                            << " elapsed_us="
+                            << lpr::elapsed_us(service_started)
+                            << std::endl;
+                    }
 
                     return Result{
                         response->decode_tensor(buffers),

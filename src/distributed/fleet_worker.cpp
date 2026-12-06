@@ -1,6 +1,7 @@
 #include "fleet_control_runtime.hpp"
 #ifdef BRAINKOALA_RESIDENT_WORKER
 #include "resident_runtime.hpp"
+#include "link_probe_runtime.hpp"
 #endif
 
 namespace fr=brainkoala::distributed::fleet_runtime;
@@ -128,6 +129,8 @@ int main(int argc,char** argv) {
 #ifdef BRAINKOALA_RESIDENT_WORKER
         brainkoala::distributed::resident_runtime::Executor
             executor(device,epoch,model,argv[4]);
+
+        std::uint64_t probe_sequence=1;
 #endif
 
         for (;;) {
@@ -137,6 +140,65 @@ int main(int argc,char** argv) {
             fc::Record raw{};
 
             channel.read_wire_exact(raw,expiry);
+
+            namespace lp=
+                brainkoala::distributed::link_probe;
+
+            namespace lpr=
+                brainkoala::distributed::link_probe_runtime;
+
+            if (lp::is_probe(raw)) {
+
+                fr::check(
+                    !executor.loaded(),
+                    "Probes require an idle unloaded worker"
+                );
+
+                const auto deadline=std::min(
+                    expiry,tr::Clock::now()+3s
+                );
+
+                const auto allowed=[&] {
+
+                    const auto current=fr::inspect_local(
+                        argv[4],model
+                    );
+
+                    fr::check(
+                        current.enabled &&
+                        !current.draining &&
+                        fl::fits(
+                            {1024*1024,1},
+                            fl::minimum(
+                                current.available,
+                                current.consent
+                            )
+                        ) &&
+                        tr::Clock::now()<deadline,
+                        "Local probe consent unavailable"
+                    );
+                };
+
+                lpr::serve(
+                    channel,raw,
+                    fl::Connection{device,epoch},
+                    model,probe_sequence,
+                    deadline,allowed
+                );
+
+                std::cout
+                    << "PROBE_COMMAND sequence="
+                    << probe_sequence
+                    << " phase="
+                    << static_cast<unsigned>(
+                        lp::phase(probe_sequence)
+                    )
+                    << std::endl;
+
+                ++probe_sequence;
+
+                continue;
+            }
 
             if (
                 brainkoala::distributed::resident_wire

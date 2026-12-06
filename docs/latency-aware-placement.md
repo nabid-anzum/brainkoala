@@ -66,3 +66,53 @@ validate remotely claimed computation. Measurement
 authentication, durable profile storage, dishonest
 worker detection and production scheduling remain
 separate engineering requirements.
+
+## Authenticated private link measurements
+
+BKQ1 defines a fixed-size measurement command on an
+existing authenticated resident fleet connection.
+
+Every command is pinned to the enrolled device,
+connection epoch, model binding and exact next sequence.
+The command sequence determines its permitted phase.
+
+Each observation includes a small application-level
+round trip, a verified 64 KiB controller-to-worker
+transfer and a verified 64 KiB worker-to-controller
+transfer.
+
+The placement component's upload and download fields
+are interpreted from the controller's perspective.
+
+All timings use the controller's monotonic clock.
+The directional durations include request, processing,
+payload validation and acknowledgement overhead.
+They are conservative application goodput observations,
+not isolated link bandwidth or raw packet-loss estimates.
+
+Payload lengths are fixed. Buffers are bounded to 4 KiB
+blocks. Each connection permits at most 64 observations.
+Commands cannot renew the current fleet lease.
+
+Only unloaded resident workers accept probes. They
+recheck local resource consent before processing and
+before acknowledgement.
+
+Partition service measurements cover actual request
+transmission, neural execution, output reception and
+successful acknowledgement. They are end-to-end service
+durations, not isolated neural compute timings.
+
+The private acceptance measures five observations per
+connection and tests live replay and consent rejection.
+
+All test workers share one physical VPS resource domain.
+The tests deliberately retain that shared-domain identity.
+No independent physical devices or geographic network
+performance are claimed.
+
+The production planner is not yet selecting the live
+resident pipeline. Separate compute calibration,
+profile lifetime management, measurement scheduling,
+production protocol negotiation, multi-domain placement
+and physical-device acceptance remain pending.

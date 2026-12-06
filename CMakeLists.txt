@@ -979,3 +979,25 @@ if(BUILD_TESTING)
     )
 
 endif()
+
+if(BUILD_TESTING)
+
+    add_executable(
+        brainkoala_link_probe_tests
+        tests/link_probe_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_link_probe_tests PRIVATE
+        brainkoala_protocol
+        Threads::Threads
+    )
+
+    bk_strict_warnings(brainkoala_link_probe_tests)
+
+    add_test(
+        NAME distributed.link-probe
+        COMMAND brainkoala_link_probe_tests
+    )
+
+endif()
