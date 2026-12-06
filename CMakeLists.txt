@@ -1071,3 +1071,52 @@ if(BUILD_TESTING)
     endforeach()
 
 endif()
+
+# The first durable storage backend is Linux-specific.
+# The portable execution journal remains available in
+# default cross-platform builds without OpenSSL.
+
+if(BRAINKOALA_ENABLE_TLS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+
+    add_library(brainkoala_execution_store INTERFACE)
+
+    target_link_libraries(
+        brainkoala_execution_store INTERFACE
+        brainkoala_core
+        brainkoala_protocol
+        OpenSSL::Crypto
+    )
+
+    if(BUILD_TESTING)
+
+        add_executable(
+            brainkoala_execution_store_tests
+            tests/execution_store_tests.cpp
+        )
+
+        target_link_libraries(
+            brainkoala_execution_store_tests PRIVATE
+            brainkoala_execution_store
+        )
+
+        bk_strict_warnings(brainkoala_execution_store_tests)
+
+        foreach(case reopen crash torn corruption locking paths limits)
+
+            add_test(
+                NAME distributed.execution-store.${case}
+                COMMAND brainkoala_execution_store_tests ${case}
+            )
+
+            set_tests_properties(
+                distributed.execution-store.${case}
+                PROPERTIES
+                WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+                TIMEOUT 30
+            )
+
+        endforeach()
+
+    endif()
+
+endif()
