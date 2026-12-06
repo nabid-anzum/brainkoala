@@ -156,3 +156,34 @@ BRAINKOALA_RESIDENT_TEST_FAULTS definition. Production
 worker behavior is unchanged by the conditional branch.
 This fixture does not establish a crash during an active
 neural compute kernel or remote-machine cleanup proof.
+
+
+## Actual durable standby recovery
+
+The private four-worker fixture prepares three active
+partitions and a weight-only stage-one standby under
+one durable group reservation.
+
+The original stage-one test worker is terminated after
+computing the second generated token but before its
+authenticated acknowledgement. The surviving controller
+retains the first committed token and sampler state.
+
+The controller verifies the failed child exit, promotes
+the prepared standby to a new active reservation serial,
+reconciles the obsolete primary ticket and explicitly
+reopens the surviving active sessions.
+
+No surviving worker is restarted or reloads its model.
+The committed prefix is replayed and its logits digest
+must equal the durable commitment. The second sampled
+token and PRNG transition must be reproduced.
+
+Actual output tensors, worker logs and independent
+journal decoding are compared with the accepted seeded
+reference. All resources are released only after the
+local supervisor verifies worker termination.
+
+This test uses four processes in one trusted physical
+VPS capacity domain. It does not claim independent
+cleanup proof on remote physical machines.

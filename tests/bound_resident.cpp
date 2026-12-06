@@ -1826,6 +1826,760 @@ void supervise_restart(
     );
 }
 
+void run_standby(
+    const std::string& fault_worker,
+    const fs::path& fixture,
+    const fs::path& roster_path,
+    const std::string& model,
+    const fs::path& output
+) {
+    fr::check(
+        std::endian::native==std::endian::little &&
+        sizeof(float)==4,
+        "Standby reference requires little-endian FP32"
+    );
+
+    rt::signal_policy();
+    fs::current_path(fixture);
+
+    const auto controller_pid=::getpid();
+    const auto pin=rt::hex<32>(model);
+    const auto roster=fr::load_roster(roster_path);
+
+    fr::check(roster.size()==4,"Expected four enrolled workers");
+
+    const auto normal_worker=(
+        fs::path(fault_worker).parent_path()/
+        "bk_resident_worker"
+    ).string();
+
+    fr::check(
+        fs::is_regular_file(normal_worker),
+        "Missing accepted normal worker"
+    );
+
+    constexpr std::array<std::uint32_t,4> stages{0,1,2,1};
+
+    const std::array<fl::Resources,4> requirements{
+        needs[0],needs[1],needs[2],needs[1]
+    };
+
+    const std::array<fl::Allocation,4> roles{
+        fl::Allocation::active,
+        fl::Allocation::active,
+        fl::Allocation::active,
+        fl::Allocation::standby
+    };
+
+    std::vector<fl::Enrollment> enrolled;
+
+    for (std::size_t i=0;i<4;++i) {
+        enrolled.push_back(roster[i].enrollment);
+
+        std::ofstream policy(
+            fixture/("standby-policy-"+std::to_string(i))
+        );
+
+        policy<<"1 "<<requirements[i].memory_bytes/mib
+              <<" 1 128 "<<model<<'\n';
+
+        policy.close();
+        fr::check(bool(policy),"Standby policy creation failed");
+    }
+
+    const auto directory=output/"journal";
+
+    fr::check(
+        fs::create_directory(directory),
+        "Cannot create standby journal"
+    );
+
+    fs::permissions(
+        directory,fs::perms::owner_all,
+        fs::perm_options::replace
+    );
+
+    es::Store store(directory,es::OpenMode::create_new);
+    df::JournalPersistence persistence(store);
+
+    fl::Registry registry(
+        enrolled,fr::lease_seconds,&persistence
+    );
+
+    const ej::Identity identity{id(1),id(101),pin};
+
+    ej::Begin spec{};
+    spec.seed=11;
+    spec.sampling.temperature=0.8;
+    spec.sampling.top_k=4;
+    spec.sampling.top_p=1.0;
+    spec.output_limit=2;
+    spec.eos=2;
+    spec.prompt_count=8;
+    spec.prefill_rows=1;
+
+    std::copy(prompt.begin(),prompt.end(),spec.prompt.begin());
+
+    append(store,identity,spec);
+
+    const tr::TlsContext context(
+        tr::Role::controller,
+        {"ca.pem","controller.pem","controller.key"}
+    );
+
+    std::array<rt::Socket,4> listeners{
+        rt::listen_private(),rt::listen_private(),
+        rt::listen_private(),rt::listen_private()
+    };
+
+    std::array<ps::Child,4> children;
+    std::array<std::unique_ptr<fr::Peer>,4> peers;
+    std::array<fl::Connection,4> connections{};
+
+    const auto pulse_all=[&] {
+        for (auto& peer:peers) {
+            if (peer) {
+                fr::check(
+                    peer->pulse()==fr::PulseResult::renewed,
+                    "Standby route heartbeat failed"
+                );
+            }
+        }
+    };
+
+    for (std::size_t i=0;i<4;++i) {
+        children[i].launch(
+            {
+                i==1 ? fault_worker : normal_worker,
+                std::to_string(i),
+                std::to_string(rt::port(listeners[i])),
+                ps::hex_id(roster[i].enrollment.device),
+                (
+                    fixture/
+                    ("standby-policy-"+std::to_string(i))
+                ).string(),
+                model
+            },
+            fixture,"/dev/null",
+            output/("worker-"+std::to_string(i)+".log")
+        );
+
+        peers[i]=fr::accept_peer(
+            registry,roster[i],context,listeners[i]
+        );
+
+        fr::check(
+            bool(peers[i]) &&
+            peers[i]->incarnation()==1,
+            "Standby enrollment failed"
+        );
+
+        connections[i]=peers[i]->connection();
+
+        pulse_all();
+    }
+
+    const auto group=registry.reserve_group(
+        connections,requirements,fr::tick(),roles
+    );
+
+    fr::check(
+        group.has_value() && group->size()==4,
+        "Atomic four-worker reservation failed"
+    );
+
+    auto tickets=*group;
+
+    std::array<std::unique_ptr<fr::BoundDispatch>,4> dispatch;
+    std::array<std::uint64_t,4> sequences{};
+    std::array<std::uint64_t,4> serials{};
+
+    bc::MemoryBudget buffers(64*mib);
+
+    for (std::size_t i=0;i<4;++i) {
+        fr::check(
+            tickets[i].serial==i+1 &&
+            tickets[i].allocation==roles[i],
+            "Unexpected initial standby reservation"
+        );
+
+        persistence.bind_execution(
+            identity,tickets[i],stages[i]
+        );
+
+        dispatch[i]=std::make_unique<fr::BoundDispatch>(
+            *peers[i],persistence,pin
+        );
+    }
+
+    fr::check(
+        store.snapshot().active_route_complete(identity),
+        "Initial durable route incomplete"
+    );
+
+    const auto next=[&](
+        std::size_t i,
+        rw::Kind kind,
+        std::uint64_t argument=0,
+        std::uint64_t extra=0,
+        std::uint64_t serial=0,
+        bw::Transition transition=bw::Transition::none
+    ) {
+        auto envelope=command(
+            identity,tickets[i],stages[i],1,kind,
+            sequences[i]+1,argument,extra,serial
+        );
+
+        envelope.transition=transition;
+        return envelope;
+    };
+
+    const auto perform=[&](
+        std::size_t i,
+        const bw::Envelope& envelope,
+        const bp::Frame* input=nullptr
+    ) {
+        pulse_all();
+
+        auto result=dispatch[i]->run(
+            envelope,input,buffers
+        );
+
+        ++sequences[i];
+        return result;
+    };
+
+    for (std::size_t i=0;i<4;++i) {
+        const auto loaded=perform(
+            i,next(
+                i,rw::Kind::load,stages[i],
+                requirements[i].memory_bytes
+            )
+        );
+
+        fr::check(
+            loaded.reply.result==weights[stages[i]],
+            "Incorrect prepared model weight allocation"
+        );
+
+        if (i<3) {
+            const auto opened=perform(
+                i,next(i,rw::Kind::open,128)
+            );
+
+            serials[i]=opened.reply.result;
+        }
+    }
+
+    const auto standby_ticket=tickets[3];
+
+    const auto premature=next(3,rw::Kind::open,128);
+
+    rejects([&] {
+        (void)dispatch[3]->run(
+            premature,nullptr,buffers
+        );
+    });
+
+    auto forged=premature;
+    forged.reservation.allocation=fl::Allocation::active;
+    forged.reservation.serial=5;
+    forged.transition=bw::Transition::promote;
+
+    rejects([&] {
+        (void)dispatch[3]->run(forged,nullptr,buffers);
+    });
+
+    fr::check(
+        sequences[3]==1 &&
+        dispatch[3]->position()==0 &&
+        serials[3]==0 &&
+        registry.snapshot(fr::tick())
+            .outstanding_reservations==4,
+        "Standby executed before promotion"
+    );
+
+    std::cout
+        <<"FOUR_AUTHENTICATED_PARTITIONS_PREPARED: PASSED\n"
+        <<"LIVE_STANDBY_PREMATURE_OPEN_REJECTED: PASSED\n"
+        <<"LIVE_FORGED_PROMOTION_REJECTED: PASSED\n"
+        <<std::flush;
+
+    std::array<std::size_t,3> route{0,1,2};
+
+    const auto pipeline=[&](
+        std::uint32_t position,
+        std::uint32_t token
+    ) {
+        std::optional<bc::Tensor> activation;
+        bp::ModelDigest digest{};
+
+        for (std::size_t stage=0;stage<3;++stage) {
+            const auto i=route[stage];
+
+            const auto operation=next(
+                i,rw::Kind::execute,
+                position,1,serials[i]
+            );
+
+            const auto binding=rw::binding(
+                operation.command,
+                operation.command.sequence
+            );
+
+            std::unique_ptr<bp::Frame> input;
+
+            if (stage==0) {
+                const std::array<std::uint32_t,1> ids{token};
+
+                input=bp::Frame::make_tokens(
+                    binding,position,ids,rw::limits,buffers
+                );
+            } else {
+                fr::check(
+                    activation.has_value(),
+                    "Missing prior validated activation"
+                );
+
+                input=bp::Frame::make_tensor(
+                    bp::Kind::activation,binding,position,
+                    *activation,rw::limits,buffers
+                );
+            }
+
+            auto result=perform(i,operation,input.get());
+
+            fr::check(
+                result.tensor.has_value() &&
+                result.reply.result==position+1 &&
+                dispatch[i]->position()==position+1,
+                "Incomplete standby pipeline operation"
+            );
+
+            digest=result.digest;
+            activation.emplace(std::move(*result.tensor));
+        }
+
+        fr::check(
+            activation.has_value(),
+            "Missing standby pipeline output"
+        );
+
+        return std::make_pair(std::move(*activation),digest);
+    };
+
+    const auto write_row=[&](
+        const char* filename,
+        const bc::Tensor& tensor
+    ) {
+        std::ofstream file(output/filename,std::ios::binary);
+        fr::check(bool(file),"Cannot create logit output");
+        export_logits(file,tensor);
+        file.close();
+        fr::check(bool(file),"Logit output close failed");
+    };
+
+    std::optional<bc::Tensor> last;
+    bp::ModelDigest last_digest{};
+
+    {
+        std::ofstream file(
+            output/"prompt.f32",std::ios::binary
+        );
+
+        fr::check(bool(file),"Cannot create prompt output");
+
+        for (std::uint32_t pos=0;pos<prompt.size();++pos) {
+            auto result=pipeline(pos,prompt[pos]);
+            export_logits(file,result.first);
+            last.emplace(std::move(result.first));
+            last_digest=result.second;
+        }
+
+        file.close();
+        fr::check(bool(file),"Prompt output close failed");
+    }
+
+    append(
+        store,identity,
+        ej::Ready{8,spec.seed,last_digest}
+    );
+
+    bc::Sampler sampler(spec.seed);
+
+    const auto first_before=sampler.state();
+
+    const auto first=sampler.select(
+        last->values().last(49152),spec.sampling,buffers
+    );
+
+    fr::check(
+        first==42 && sampler.state()!=first_before,
+        "Unexpected first seeded token"
+    );
+
+    {
+        auto result=pipeline(8,first);
+
+        write_row("next.f32",result.first);
+
+        append(
+            store,identity,
+            ej::Commit{
+                0,8,first,first_before,
+                sampler.state(),result.second
+            }
+        );
+
+        last.emplace(std::move(result.first));
+        last_digest=result.second;
+    }
+
+    const auto committed=store.snapshot();
+    const auto& durable=committed.get(identity);
+
+    fr::check(
+        durable.output_count==1 &&
+        durable.position()==9 &&
+        durable.phase==ej::Phase::ready &&
+        durable.sampler_state==sampler.state() &&
+        committed.sequence()==13,
+        "First durable token boundary invalid"
+    );
+
+    std::cout
+        <<"FIRST_DURABLE_TOKEN_COMMITTED: PASSED\n"
+        <<"STANDBY_CONTROLLER_PID="<<controller_pid
+        <<std::endl;
+
+    const auto second_before=sampler.state();
+
+    const auto second=sampler.select(
+        last->values().last(49152),spec.sampling,buffers
+    );
+
+    const auto second_after=sampler.state();
+
+    fr::check(
+        second==198 && second_after!=second_before,
+        "Unexpected second seeded token"
+    );
+
+    std::cout
+        <<"INTERRUPTED_SELECTION token="<<second
+        <<" before="<<second_before
+        <<" after="<<second_after<<std::endl;
+
+    bool disconnected=false;
+
+    try {
+        (void)pipeline(9,second);
+    } catch (const tr::Error&) {
+        disconnected=true;
+    }
+
+    fr::check(
+        disconnected &&
+        dispatch[1]->failed() &&
+        !fr::view(registry,connections[1].device).fresh &&
+        dispatch[0]->position()==10 &&
+        dispatch[1]->position()==9 &&
+        dispatch[2]->position()==9 &&
+        dispatch[3]->position()==0 &&
+        registry.snapshot(fr::tick())
+            .outstanding_reservations==4 &&
+        store.snapshot().sequence()==committed.sequence() &&
+        store.snapshot().get(identity).output_count==1 &&
+        store.snapshot().get(identity).sampler_state==
+            second_before,
+        "Primary loss changed the committed boundary"
+    );
+
+    fr::check(
+        fs::copy_file(
+            directory/"execution.journal",
+            output/"failure-boundary.journal"
+        ),
+        "Cannot preserve actual worker-failure boundary"
+    );
+
+    std::cout
+        <<"ACTUAL_PRIMARY_ACK_LOSS: PASSED\n"
+        <<"UNCOMMITTED_TOKEN_AND_SAMPLER_ISOLATED: PASSED\n"
+        <<"FAILED_RESERVATION_RETAINED: PASSED\n";
+
+    wait_child(children[1],137);
+
+    const auto failed_ticket=tickets[1];
+
+    dispatch[1].reset();
+    peers[1].reset();
+
+    std::cout<<"FAILED_PRIMARY_SIGKILL_REAPED: PASSED\n";
+
+    pulse_all();
+
+    const auto promoted=registry.promote_standby(
+        standby_ticket,fr::tick()
+    );
+
+    fr::check(
+        promoted.has_value() &&
+        promoted->owner==standby_ticket.owner &&
+        promoted->resources==standby_ticket.resources &&
+        promoted->serial==5 &&
+        promoted->allocation==fl::Allocation::active,
+        "Actual durable standby promotion failed"
+    );
+
+    tickets[3]=*promoted;
+
+    {
+        const auto state=store.snapshot();
+
+        fr::check(
+            state.incarnation()==1 &&
+            state.get(identity).phase==ej::Phase::needs_replay &&
+            state.get(identity).output_count==1 &&
+            !state.binding_current(identity,failed_ticket,1) &&
+            !state.binding_current(identity,standby_ticket,1) &&
+            state.binding_current(identity,*promoted,1) &&
+            state.active_route_complete(identity),
+            "Promoted route ownership not fenced"
+        );
+    }
+
+    fr::check(
+        registry.confirm_stopped(failed_ticket) &&
+        !registry.confirm_stopped(standby_ticket) &&
+        registry.snapshot(fr::tick())
+            .outstanding_reservations==3,
+        "Exact old-ticket reconciliation failed"
+    );
+
+    std::cout
+        <<"DURABLE_STANDBY_PROMOTION: PASSED\n"
+        <<"OBSOLETE_ACTIVE_AND_STANDBY_TICKETS_FENCED: PASSED\n";
+
+    route[1]=3;
+
+    const auto old_serials=serials;
+
+    for (const std::size_t i:{0U,2U}) {
+        const auto closed=perform(
+            i,next(i,rw::Kind::close,0,0,serials[i])
+        );
+
+        fr::check(
+            closed.reply.used==weights[stages[i]],
+            "Surviving session cleanup leaked memory"
+        );
+
+        const auto reopened=perform(
+            i,next(
+                i,rw::Kind::open,128,0,0,
+                bw::Transition::replay_open
+            )
+        );
+
+        serials[i]=reopened.reply.result;
+
+        fr::check(
+            serials[i]>old_serials[i] &&
+            dispatch[i]->position()==0,
+            "Surviving session was not freshly reopened"
+        );
+
+        const auto stale=next(
+            i,rw::Kind::execute,0,1,old_serials[i]
+        );
+
+        rejects([&] {
+            (void)dispatch[i]->run(stale,nullptr,buffers);
+        });
+    }
+
+    const auto opened=perform(
+        3,next(
+            3,rw::Kind::open,128,0,0,
+            bw::Transition::promote
+        )
+    );
+
+    serials[3]=opened.reply.result;
+
+    fr::check(
+        serials[3]>0 &&
+        sequences[3]==2 &&
+        dispatch[3]->position()==0,
+        "Prepared standby did not open promoted session"
+    );
+
+    std::cout
+        <<"SURVIVOR_SESSION_SERIALS_RENEWED: PASSED\n"
+        <<"PREPARED_STANDBY_OPENED_WITHOUT_RELOAD: PASSED\n";
+
+    last.reset();
+
+    {
+        std::ofstream file(
+            output/"replayed.f32",std::ios::binary
+        );
+
+        fr::check(bool(file),"Cannot create replay output");
+
+        for (std::uint32_t pos=0;pos<durable.position();++pos) {
+            const auto token=
+                pos<spec.prompt_count
+                    ? spec.prompt[pos]
+                    : durable.output[pos-spec.prompt_count];
+
+            auto result=pipeline(pos,token);
+
+            export_logits(file,result.first);
+
+            last.emplace(std::move(result.first));
+            last_digest=result.second;
+        }
+
+        file.close();
+        fr::check(bool(file),"Replay output close failed");
+    }
+
+    fr::check(
+        last_digest==durable.logits_digest &&
+        store.snapshot().get(identity).sampler_state==
+            durable.sampler_state &&
+        ::getpid()==controller_pid,
+        "Durable standby replay mismatch"
+    );
+
+    append(
+        store,identity,
+        ej::Ready{
+            durable.position(),
+            durable.sampler_state,last_digest
+        }
+    );
+
+    std::cout
+        <<"DURABLE_PREFIX_RECONSTRUCTED: PASSED\n"
+        <<"CONTROLLER_PROCESS_AND_INCARNATION_PRESERVED: PASSED\n";
+
+    bc::Sampler restored(durable.sampler_state);
+
+    const auto recovered_before=restored.state();
+
+    const auto recovered_token=restored.select(
+        last->values().last(49152),spec.sampling,buffers
+    );
+
+    fr::check(
+        recovered_token==second &&
+        recovered_before==second_before &&
+        restored.state()==second_after,
+        "Interrupted seeded selection not reproduced"
+    );
+
+    std::cout
+        <<"RECOVERED_SELECTION token="<<recovered_token
+        <<" before="<<recovered_before
+        <<" after="<<restored.state()<<std::endl;
+
+    {
+        auto result=pipeline(9,recovered_token);
+
+        write_row("second.f32",result.first);
+
+        const ej::Commit commitment{
+            1,9,recovered_token,recovered_before,
+            restored.state(),result.second
+        };
+
+        append(store,identity,commitment);
+
+        rejects([&] {
+            append(store,identity,commitment);
+        });
+
+        const auto state=store.snapshot();
+
+        fr::check(
+            state.incarnation()==1 &&
+            state.get(identity).terminal() &&
+            state.get(identity).output_count==2 &&
+            state.get(identity).output[0]==first &&
+            state.get(identity).output[1]==second &&
+            state.get(identity).sampler_state==second_after,
+            "Recovered durable commitments invalid"
+        );
+    }
+
+    last.reset();
+
+    fr::check(
+        buffers.snapshot().used_bytes==0,
+        "Standby controller buffers leaked"
+    );
+
+    for (const auto i:route) {
+        const auto closed=perform(
+            i,next(i,rw::Kind::close,0,0,serials[i])
+        );
+
+        fr::check(
+            closed.reply.used==weights[stages[i]],
+            "Final session cleanup leaked memory"
+        );
+
+        const auto unloaded=perform(
+            i,next(i,rw::Kind::unload)
+        );
+
+        fr::check(
+            unloaded.reply.used==0,
+            "Final model unload leaked memory"
+        );
+    }
+
+    for (const auto i:route) {
+        pulse_all();
+
+        peers[i]->finish();
+        wait_child(children[i],0);
+
+        dispatch[i].reset();
+        peers[i].reset();
+
+        fr::check(
+            registry.confirm_stopped(tickets[i]),
+            "Exact final reservation release failed"
+        );
+    }
+
+    const auto final=registry.snapshot(fr::tick());
+
+    fr::check(
+        final.outstanding_reservations==0 &&
+        final.fresh_connections==0 &&
+        final.reserved==fl::Resources{} &&
+        ::getpid()==controller_pid &&
+        store.snapshot().incarnation()==1,
+        "Final durable standby ownership leaked"
+    );
+
+    for (const auto& child:children) {
+        fr::check(!child.running(),"Unreaped standby child");
+    }
+
+    std::cout
+        <<"SEEDED_SELECTION_REPRODUCED: PASSED\n"
+        <<"NO_DUPLICATE_TOKEN_COMMITMENT: PASSED\n"
+        <<"ALL_FOUR_WORKERS_REAPED: PASSED\n"
+        <<"ALL_DURABLE_RESERVATIONS_RELEASED: PASSED\n"
+        <<"ACTUAL_DURABLE_STANDBY_RECOVERY: PASSED\n";
+}
+
 } // namespace
 
 int main(int argc,char** argv) {
@@ -1838,6 +2592,14 @@ int main(int argc,char** argv) {
         );
 
         const std::string scenario=argv[6];
+
+        if (scenario=="standby-recover") {
+            run_standby(
+                argv[1],argv[2],argv[3],
+                argv[4],argv[5]
+            );
+            return EXIT_SUCCESS;
+        }
 
         fr::check(
             scenario=="bound-normal" ||
