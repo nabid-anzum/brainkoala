@@ -91,3 +91,37 @@ and its actual replay digest has been validated.
 The F1 fixture initially confused explicit promotion
 fencing with incarnation-based fencing. The correction
 does not modify the production authorization predicate.
+
+
+## Seeded partial-forward controller recovery
+
+The private fixture additionally accepts
+BK_PRIVATE_SEEDED_RESTART=1 for its restart scenarios.
+The fixture uses seed 11, temperature 0.8, top-k 4
+and top-p 1.0.
+
+The first generated token is committed durably.
+The controller samples the second token, advancing
+its in-memory PRNG state, and executes stage zero
+over the authenticated bound transport.
+
+After receiving and validating the stage-zero reply,
+but before dispatching stage one, the controller
+stops at a deterministic partial-forward boundary.
+Partition positions are 10, 9 and 9; the journal
+still contains only the first output commitment.
+
+The surviving supervisor kills and reaps the old
+controller and workers. A fresh controller restores
+the committed sampler state, replays the durable
+prefix, resamples the unfinished token and executes
+all three partitions.
+
+The uninterrupted and recovered runs must agree
+on generated tokens, sampler transitions, canonical
+commitment payloads and actual numerical outputs.
+
+This tests an unfinished distributed forward with
+one acknowledged partition. It does not claim that
+the controller was killed during an unacknowledged
+remote operation or an active neural compute kernel.

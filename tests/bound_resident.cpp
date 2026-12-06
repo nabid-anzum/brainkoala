@@ -193,6 +193,17 @@ void run(
     const bool recovering=recovery==Recovery::resume;
     const bool long_run=recovery!=Recovery::none;
 
+    const auto* seeded_mode=
+        std::getenv("BK_PRIVATE_SEEDED_RESTART");
+
+    const bool seeded=seeded_mode!=nullptr;
+
+    fr::check(
+        !seeded ||
+        (long_run && std::string(seeded_mode)=="1"),
+        "Invalid private seeded restart mode"
+    );
+
     fr::check(
         !long_run || !loss,
         "Conflicting private recovery modes"
@@ -275,7 +286,9 @@ void run(
     ej::Begin spec{};
 
     spec.seed=11;
-    spec.sampling.temperature=0.0;
+    spec.sampling.temperature=seeded ? 0.8 : 0.0;
+    spec.sampling.top_k=seeded ? 4U : 0U;
+    spec.sampling.top_p=1.0;
     spec.output_limit=long_run ? 2 : 1;
     spec.eos=2;
     spec.prompt_count=8;
@@ -409,6 +422,19 @@ void run(
                 .outstanding_reservations==0 &&
             store.snapshot().get(identity).output_count==1,
             "Reconciliation lost durable execution state"
+        );
+
+        fr::check(
+            restored->specification.seed==spec.seed &&
+            restored->specification.sampling.temperature==
+                spec.sampling.temperature &&
+            restored->specification.sampling.top_k==
+                spec.sampling.top_k &&
+            restored->specification.sampling.top_p==
+                spec.sampling.top_p &&
+            (!seeded ||
+             restored->sampler_state!=spec.seed),
+            "Persisted sampling specification or state mismatch"
         );
 
         spec=restored->specification;
@@ -760,6 +786,49 @@ void run(
                 "Incomplete bound neural operation"
             );
 
+            // At this deterministic boundary stage zero
+            // has actually completed the second generated
+            // token's forward operation. Stages one and two
+            // have not yet executed that position.
+            if (
+                seeded &&
+                recovery==Recovery::crash &&
+                position==9 &&
+                stage==0
+            ) {
+
+                const auto state=store.snapshot();
+                const auto& execution=state.get(identity);
+
+                fr::check(
+                    state.sequence()==11 &&
+                    execution.output_count==1 &&
+                    execution.position()==9 &&
+                    execution.phase==ej::Phase::ready &&
+                    execution.sampler_state!=spec.seed &&
+                    dispatch[0]->position()==10 &&
+                    dispatch[1]->position()==9 &&
+                    dispatch[2]->position()==9 &&
+                    registry.snapshot(fr::tick())
+                        .outstanding_reservations==3,
+                    "Unexpected partial forward crash state"
+                );
+
+                std::cout
+                    <<"PARTIAL_FORWARD_POSITIONS=10,9,9"
+                    <<std::endl
+                    <<"PARTIAL_FORWARD_NO_SECOND_COMMIT: PASSED"
+                    <<std::endl
+                    <<"CONTROLLER_CRASH_BOUNDARY_READY: PASSED"
+                    <<std::endl;
+
+                (void)::raise(SIGSTOP);
+
+                throw std::runtime_error(
+                    "Partial forward crash controller resumed"
+                );
+            }
+
             digest=result.digest;
 
             activation.emplace(
@@ -884,6 +953,44 @@ void run(
             const auto position=
                 spec.prompt_count+index;
 
+            if (seeded) {
+
+                fr::check(
+                    sampler.state()!=before &&
+                    (selected!=spec.eos ||
+                     index+1==spec.output_limit),
+                    "Seeded sampler did not advance or ended early"
+                );
+
+                std::cout
+                    <<"SEEDED_SELECTION incarnation="
+                    <<incarnation
+                    <<" index="<<index
+                    <<" token="<<selected
+                    <<" before="<<before
+                    <<" after="<<sampler.state()
+                    <<std::endl;
+
+                if (
+                    recovery==Recovery::crash &&
+                    index==1
+                ) {
+
+                    const auto durable=store.snapshot();
+
+                    fr::check(
+                        durable.get(identity).output_count==1 &&
+                        durable.get(identity).sampler_state==before &&
+                        durable.sequence()==11,
+                        "Uncommitted sampling changed durable state"
+                    );
+
+                    std::cout
+                        <<"UNCOMMITTED_SAMPLER_ADVANCE_ISOLATED: PASSED"
+                        <<std::endl;
+                }
+            }
+
             auto result=pipeline(position,selected);
 
             {
@@ -939,7 +1046,8 @@ void run(
 
             if (
                 recovery==Recovery::crash &&
-                index==0
+                index==0 &&
+                !seeded
             ) {
 
                 fr::check(
