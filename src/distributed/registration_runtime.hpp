@@ -1,7 +1,7 @@
 #pragma once
 
 #include "private_runtime.hpp"
-#include "brainkoala/distributed/registration.hpp"
+#include "brainkoala/distributed/recovery.hpp"
 
 #include <fstream>
 #include <iostream>
@@ -194,6 +194,11 @@ inline reg::Record read_record(
     return record;
 }
 
+inline constexpr const char* standby_name=
+    "worker-004.test.brainkoala.invalid";
+
+struct StandbyReleased final {};
+
 struct RegisteredLaunch final {
     Assignment assignment;
     Consent consent;
@@ -206,7 +211,7 @@ inline RegisteredLaunch register_worker(
     const char* policy_path
 ) {
     require(
-        identity_index<worker_names.size(),
+        identity_index<=worker_names.size(),
         "Unknown private worker identity"
     );
 
@@ -249,9 +254,30 @@ inline RegisteredLaunch register_worker(
         << " eligible=" << reg::eligible_memory(offer)
         << std::endl;
 
-    const auto assignment=reg::decode_assignment(
-        read_record(*channel,deadline)
+    const auto assignment_deadline=
+        identity_index==worker_names.size()
+            ? Clock::now()+90s
+            : deadline;
+
+    const auto record=read_record(
+        *channel,assignment_deadline
     );
+
+    if (
+        identity_index==worker_names.size() &&
+        record==recovery::release_spare()
+    ) {
+        channel->write_wire(
+            recovery::spare_released(),
+            assignment_deadline
+        );
+
+        channel->shutdown(assignment_deadline);
+
+        throw StandbyReleased{};
+    }
+
+    const auto assignment=reg::decode_assignment(record);
 
     // Reinspect resources before accepting the grant.
     // An authenticated controller cannot increase

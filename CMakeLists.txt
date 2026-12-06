@@ -566,6 +566,7 @@ if(BRAINKOALA_ENABLE_TLS)
         bk_chat_controller PRIVATE
         brainkoala_transport
         brainkoala_core
+        OpenSSL::Crypto
     )
 
     bk_strict_warnings(bk_chat_controller)
@@ -643,4 +644,25 @@ if(BUILD_TESTING)
         bk_strict_warnings(bk_lifecycle_faults)
 
     endif()
+endif()
+
+if(BUILD_TESTING)
+
+    add_executable(
+        brainkoala_recovery_tests
+        tests/recovery_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_recovery_tests PRIVATE
+        brainkoala_protocol
+    )
+
+    bk_strict_warnings(brainkoala_recovery_tests)
+
+    add_test(
+        NAME distributed.recovery
+        COMMAND brainkoala_recovery_tests
+    )
+
 endif()

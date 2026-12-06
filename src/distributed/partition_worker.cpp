@@ -47,7 +47,7 @@ int main(int argc,char** argv) {
                 const auto p=number(argv[3]);
 
                 require(
-                    index<3 && p>0 && p<=65535,
+                    index<=worker_names.size() && p>0 && p<=65535,
                     "Invalid registration endpoint"
                 );
 
@@ -388,6 +388,14 @@ int main(int argc,char** argv) {
         std::cout
             << "RELEASED stage=" << stage
             << " bytes=0" << std::endl;
+
+        return 0;
+
+    } catch (const StandbyReleased&) {
+
+        std::cout
+            << "STANDBY_RELEASED identity=3"
+            << std::endl;
 
         return 0;
 

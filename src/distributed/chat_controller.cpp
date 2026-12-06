@@ -1,4 +1,7 @@
 #include "lifecycle_runtime.hpp"
+#include "brainkoala/distributed/recovery.hpp"
+
+#include <openssl/evp.h>
 
 #include "brainkoala/core/generation.hpp"
 #include "brainkoala/core/tokenizer.hpp"
@@ -82,10 +85,31 @@ std::vector<ChatMessage> read_messages() {
 class Pipeline final {
 public:
 
-    explicit Pipeline(Binding binding,bool registered)
+    explicit Pipeline(
+        Binding binding,bool registered,bool recover=false
+    )
         : binding_(binding),
           lease_(Clock::now()+90s),
-          registered_(registered) {
+          registered_(registered),
+          recover_(recover),
+          peer_bindings_{binding,binding,binding} {
+
+        require(
+            !recover_ || registered_,
+            "Recovery requires registered workers"
+        );
+
+        if (recover_) {
+
+            // Allocate journal metadata before execution.
+            // Retained frame payloads use the existing budget.
+
+            for (auto& entries:journal_) {
+                entries.reserve(context_capacity);
+            }
+
+            output_hashes_.reserve(context_capacity);
+        }
 
         const TlsContext context(
             Role::controller,
@@ -98,6 +122,12 @@ public:
             listen_private()
         };
 
+        std::optional<Socket> spare_listener;
+
+        if (recover_) {
+            spare_listener.emplace(listen_private());
+        }
+
         std::cout
             << "CONTROLLER pid=" << ::getpid()
             << std::endl;
@@ -106,8 +136,13 @@ public:
             << "PORTS "
             << port(listeners[0]) << ' '
             << port(listeners[1]) << ' '
-            << port(listeners[2])
-            << std::endl;
+            << port(listeners[2]);
+
+        if (spare_listener) {
+            std::cout << ' ' << port(*spare_listener);
+        }
+
+        std::cout << std::endl;
 
         std::array<registration::Offer,3> offers{};
 
@@ -163,6 +198,30 @@ public:
                 << std::endl;
 
             }
+        }
+
+        if (recover_) {
+
+            standby_=std::make_unique<TlsChannel>(
+                context,
+                accept_private(
+                    *spare_listener,operation(lease_)
+                ),
+                registration_runtime::standby_name,
+                operation(lease_)
+            );
+
+            standby_offer_=registration::decode_offer(
+                registration_runtime::read_record(
+                    *standby_,operation(lease_)
+                )
+            );
+
+            std::cout
+                << "STANDBY_REGISTERED identity=3"
+                << " eligible="
+                << registration::eligible_memory(standby_offer_)
+                << std::endl;
         }
 
         if (registered) {
@@ -277,6 +336,10 @@ public:
             "Invalid pipeline batch"
         );
 
+        if (recover_) {
+            return recovery_forward(tokens);
+        }
+
         const auto rows=
             static_cast<std::uint32_t>(tokens.size());
 
@@ -346,6 +409,10 @@ public:
         return result;
     }
 
+    bool recovery_enabled() const noexcept {
+        return recover_;
+    }
+
     void finish() {
 
         require(!closed_,"Pipeline already closed");
@@ -359,7 +426,7 @@ public:
 
             auto cancel=Frame::make_control(
                 Kind::cancel,
-                sequence(binding_,incoming),
+                sequence(peer_bindings_[i],incoming),
                 chat_limits,budget_
             );
 
@@ -371,17 +438,380 @@ public:
                 chat_limits,budget_,worker_deadline(i),
                 Expected{
                     Kind::acknowledgement,
-                    sequence(binding_,incoming+1U)
+                    sequence(peer_bindings_[i],incoming+1U)
                 }
             );
 
             workers_[i]->shutdown(worker_deadline(i));
         }
 
+        if (recover_) {
+
+            retire_spare();
+
+            for (auto& entries:journal_) {
+                entries.clear();
+            }
+
+            output_hashes_.clear();
+
+            std::cout
+                << "RECOVERY_SUMMARY replacements=" << replacements_
+                << " replay_batches=" << replay_batches_
+                << " replay_positions=" << replay_positions_
+                << " replay_bytes=" << replay_bytes_
+                << std::endl;
+        }
+
         closed_=true;
     }
 
 private:
+
+    using Digest=std::array<unsigned char,32>;
+    using BatchDigests=std::array<Digest,3>;
+
+
+    static Digest payload_digest(const Frame& frame) {
+
+        const auto payload=
+            frame.wire().subspan(brainkoala::protocol::header_bytes);
+
+        Digest digest{};
+        std::size_t length=0;
+
+        require(
+            EVP_Q_digest(
+                nullptr,"SHA256",nullptr,
+                payload.data(),payload.size(),
+                digest.data(),&length
+            )==1 && length==digest.size(),
+            "Recovery payload digest failed"
+        );
+
+        return digest;
+    }
+
+    std::unique_ptr<Frame> execute_stage(
+        std::size_t stage,
+        const Frame& source,
+        std::uint64_t batch,
+        bool replay
+    ) {
+        require(stage<3,"Invalid recovery stage");
+
+        const auto incoming=1U+batch*4U+stage;
+        const auto kind=
+            stage==0 ? Kind::tokens : Kind::activation;
+
+        require(
+            source.header().kind==kind,
+            "Incorrect journal input kind"
+        );
+
+        const auto layout=source.layout();
+
+        auto outgoing=recovery::rebind(
+            source,
+            sequence(peer_bindings_[stage],incoming),
+            chat_limits,budget_
+        );
+
+        heartbeat_at(stage,incoming,layout.position);
+
+        workers_[stage]->send(
+            *outgoing,worker_deadline(stage)
+        );
+
+        auto response=workers_[stage]->receive(
+            chat_limits,budget_,worker_deadline(stage),
+            Expected{
+                stage==2 ? Kind::logits : Kind::activation,
+                sequence(peer_bindings_[stage],incoming+1U)
+            }
+        );
+
+        require(
+            response->layout().position==layout.position &&
+            response->layout().rows==layout.rows,
+            "Incorrect recovery response position"
+        );
+
+        const auto bytes=
+            outgoing->wire().size()+response->wire().size();
+
+        if (replay) {
+            replay_bytes_+=bytes;
+        } else {
+            logical_bytes_+=bytes;
+        }
+
+        return response;
+    }
+
+    static bool recoverable(const Error& error) noexcept {
+
+        const auto reason=error.reason();
+
+        return
+            reason==Failure::tls ||
+            reason==Failure::io ||
+            reason==Failure::peer_closed ||
+            reason==Failure::deadline;
+    }
+
+    void replace_worker(std::size_t stage) {
+
+        require(
+            standby_ && standby_->is_open() &&
+            replacements_==0,
+            "No remaining replacement worker"
+        );
+
+        require(
+            recovery::compatible(standby_offer_,stage),
+            "No compatible replacement capacity"
+        );
+
+        require(
+            Clock::now()<lease_,
+            "Recovery request deadline expired"
+        );
+
+        require(
+            journal_[stage].size()==batches_ &&
+            output_hashes_.size()==batches_,
+            "Committed recovery journal inconsistent"
+        );
+
+        const auto obsolete=peer_bindings_[stage];
+        const auto replacement=recovery::next_epoch(obsolete);
+
+        std::cout
+            << "RECOVERY_BEGIN stage=" << stage
+            << " old_epoch=" << obsolete.epoch
+            << " new_epoch=" << replacement.epoch
+            << " committed=" << position_
+            << " batches=" << batches_
+            << std::endl;
+
+        // Fence the failed channel before accepting
+        // any result from a replacement assignment.
+
+        workers_[stage]->close();
+        workers_[stage].reset();
+
+        peer_bindings_[stage]=replacement;
+
+        workers_[stage]=std::move(standby_);
+
+        const auto assignment=registration::make_assignment(
+            replacement,
+            static_cast<std::uint32_t>(stage),
+            registration::stage_memory[stage],
+            registration::max_context,
+            lifecycle::maximum_lease_seconds
+        );
+
+        worker_leases_[stage]=
+            Clock::now()+assignment.lease;
+
+        workers_[stage]->write_wire(
+            registration::encode_assignment(assignment),
+            worker_deadline(stage)
+        );
+
+        {
+            auto ready=workers_[stage]->receive(
+                chat_limits,budget_,worker_deadline(stage),
+                Expected{Kind::acknowledgement,replacement}
+            );
+
+            require(
+                ready->header().payload_bytes==0,
+                "Invalid replacement readiness"
+            );
+        }
+
+        std::cout
+            << "RECOVERY_READY stage=" << stage
+            << " identity=3"
+            << " epoch=" << replacement.epoch
+            << std::endl;
+
+        std::uint32_t restored=0;
+
+        for (std::size_t batch=0;batch<batches_;++batch) {
+
+            const auto& input=*journal_[stage][batch];
+            const auto layout=input.layout();
+
+            require(
+                layout.position==restored,
+                "Recovery journal position gap"
+            );
+
+            auto output=execute_stage(
+                stage,input,batch,true
+            );
+
+            // Verify the exact canonical payload against
+            // the digest recorded at the original commit.
+
+            require(
+                payload_digest(*output)==
+                    output_hashes_[batch][stage],
+                "Replayed model output differs from commit"
+            );
+
+            restored+=layout.rows;
+            ++replay_batches_;
+            replay_positions_+=layout.rows;
+
+            std::cout
+                << "RECOVERY_REPLAY stage=" << stage
+                << " batch=" << batch
+                << " position=" << layout.position
+                << " rows=" << layout.rows
+                << " epoch=" << replacement.epoch
+                << " digest=exact"
+                << std::endl;
+        }
+
+        require(
+            restored==position_,
+            "Replacement cache position mismatch"
+        );
+
+        ++replacements_;
+
+        std::cout
+            << "RECOVERY_COMPLETE stage=" << stage
+            << " epoch=" << replacement.epoch
+            << " committed=" << position_
+            << " replay_batches=" << replay_batches_
+            << " replay_positions=" << restored
+            << std::endl;
+    }
+
+    Tensor recovery_forward(std::span<const Id> tokens) {
+
+        require(
+            batches_<context_capacity &&
+            output_hashes_.size()==batches_,
+            "Recovery journal capacity exhausted"
+        );
+
+        const auto rows=
+            static_cast<std::uint32_t>(tokens.size());
+
+        std::array<std::unique_ptr<Frame>,3> pending;
+        BatchDigests digests{};
+
+        auto frame=Frame::make_tokens(
+            sequence(peer_bindings_[0],1U+batches_*4U),
+            position_,tokens,chat_limits,budget_
+        );
+
+        for (std::size_t stage=0;stage<3;++stage) {
+
+            require(
+                journal_[stage].size()==batches_,
+                "Recovery journal batch mismatch"
+            );
+
+            pending[stage]=std::move(frame);
+
+            try {
+
+                frame=execute_stage(
+                    stage,*pending[stage],batches_,false
+                );
+
+            } catch (const Error& error) {
+
+                if (!recoverable(error)) throw;
+
+                std::cout
+                    << "WORKER_FAILURE stage=" << stage
+                    << " committed=" << position_
+                    << std::endl;
+
+                replace_worker(stage);
+
+                // Retry the same pending input.
+                // Do not sample or commit another token.
+
+                frame=execute_stage(
+                    stage,*pending[stage],batches_,false
+                );
+            }
+
+            digests[stage]=payload_digest(*frame);
+        }
+
+        auto result=frame->decode_tensor(budget_);
+
+        require(
+            result.shape().rank()==2 &&
+            result.shape().dimension(0)==rows &&
+            result.shape().dimension(1)==vocabulary,
+            "Invalid recovered pipeline logits"
+        );
+
+        // All stage results have now succeeded.
+        // Journal metadata was reserved at admission.
+
+        for (std::size_t stage=0;stage<3;++stage) {
+            journal_[stage].push_back(
+                std::move(pending[stage])
+            );
+        }
+
+        output_hashes_.push_back(digests);
+
+        position_+=rows;
+        ++batches_;
+
+        return result;
+    }
+
+    void retire_spare() {
+
+        if (!standby_) return;
+
+        try {
+
+            const auto deadline=operation(lease_);
+
+            standby_->write_wire(
+                recovery::release_spare(),deadline
+            );
+
+            require(
+                registration_runtime::read_record(
+                    *standby_,deadline
+                )==recovery::spare_released(),
+                "Invalid spare release acknowledgement"
+            );
+
+            standby_->shutdown(deadline);
+
+            std::cout
+                << "UNUSED_SPARE_RELEASED"
+                << std::endl;
+
+        } catch (const Error&) {
+
+            standby_->close();
+
+            std::cout
+                << "UNUSED_SPARE_DISCONNECTED"
+                << std::endl;
+        }
+
+        standby_.reset();
+    }
 
     Deadline worker_deadline(std::size_t stage) const {
 
@@ -393,15 +823,22 @@ private:
     }
 
     void heartbeat(
+        std::size_t stage,std::uint64_t incoming
+    ) {
+        heartbeat_at(stage,incoming,position_);
+    }
+
+    void heartbeat_at(
         std::size_t stage,
-        std::uint64_t incoming
+        std::uint64_t incoming,
+        std::uint32_t position
     ) {
         if (!registered_) return;
 
         const lifecycle::Pulse pulse{
-            sequence(binding_,incoming),
+            sequence(peer_bindings_[stage],incoming),
             static_cast<std::uint32_t>(stage),
-            position_,
+            position,
             lifecycle::maximum_lease_seconds
         };
 
@@ -419,7 +856,7 @@ private:
 
         std::cout
             << "HEARTBEAT stage=" << stage
-            << " position=" << position_
+            << " position=" << position
             << " sequence=" << incoming
             << " consent=" << renewal.offer.consent_memory
             << " available=" << renewal.offer.available_memory
@@ -432,6 +869,8 @@ private:
     Deadline lease_;
     bool registered_;
     std::array<Deadline,3> worker_leases_{};
+    bool recover_;
+    std::array<Binding,3> peer_bindings_;
 
     MemoryBudget budget_{16U*1024U*1024U};
 
@@ -441,6 +880,20 @@ private:
     std::uint64_t batches_=0;
     std::size_t logical_bytes_=0;
     bool closed_=false;
+
+    std::unique_ptr<TlsChannel> standby_;
+    registration::Offer standby_offer_{};
+
+    std::array<
+        std::vector<std::unique_ptr<Frame>>,3
+    > journal_;
+
+    std::vector<BatchDigests> output_hashes_;
+
+    std::size_t replacements_=0;
+    std::size_t replay_batches_=0;
+    std::size_t replay_positions_=0;
+    std::size_t replay_bytes_=0;
 };
 
 struct Result final {
@@ -565,6 +1018,17 @@ Result generate(
 
         result.generated.push_back(selected);
 
+        if (pipeline.recovery_enabled()) {
+
+            std::cout
+                << "COMMITTED_TOKEN index="
+                << result.generated.size()
+                << " position=" << pipeline.position()
+                << " token=" << selected
+                << " sampler=" << sampler.state()
+                << std::endl;
+        }
+
         if (result.generated.size()==1) {
 
             first_commit=Clock::now();
@@ -656,7 +1120,8 @@ int main(int argc,char** argv) {
         require(
             argc==6 ||
             (argc==7 &&
-             std::string_view(argv[6])=="REGISTER"),
+             (std::string_view(argv[6])=="REGISTER" ||
+             std::string_view(argv[6])=="RECOVER")),
             "Expected request, session, model, epoch, max output"
         );
 
@@ -700,7 +1165,11 @@ int main(int argc,char** argv) {
             "Prompt context limit exceeded"
         );
 
-        Pipeline pipeline(binding,argc==7);
+        Pipeline pipeline(
+            binding,argc==7,
+            argc==7 &&
+            std::string_view(argv[6])=="RECOVER"
+        );
 
         const auto result=generate(
             pipeline,prompt,
