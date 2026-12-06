@@ -214,6 +214,52 @@ int main(int argc,char** argv) {
                     envelope,reply
                 );
 
+#ifdef BRAINKOALA_RESIDENT_TEST_FAULTS
+                const auto* withhold=std::getenv(
+                    "BK_PRIVATE_UNACKED_CRASH"
+                );
+
+                if (
+                    withhold &&
+                    std::string(withhold)=="1" &&
+                    incarnation==1 &&
+                    envelope.stage==0 &&
+                    envelope.command.kind==
+                        brainkoala::distributed::resident_wire::
+                            Kind::execute &&
+                    envelope.command.argument==9 &&
+                    envelope.command.extra==1
+                ) {
+
+                    fr::check(
+                        !reply.denied &&
+                        reply.result==10 &&
+                        bound_guard->position()==10,
+                        "Withheld acknowledgement boundary invalid"
+                    );
+
+                    std::cout
+                        <<"BOUND_ACK_WITHHELD incarnation="
+                        <<incarnation
+                        <<" epoch="<<epoch
+                        <<" reservation="
+                        <<envelope.reservation.serial
+                        <<" stage="<<envelope.stage
+                        <<" sequence="
+                        <<envelope.command.sequence
+                        <<" position="<<bound_guard->position()
+                        <<std::endl;
+
+                    // Only the isolated test worker stops.
+                    // It cannot send an acknowledgement.
+                    (void)std::raise(SIGSTOP);
+
+                    throw std::runtime_error(
+                        "Withheld-ACK worker unexpectedly resumed"
+                    );
+                }
+#endif
+
                 const auto response=bw::encode_reply(
                     envelope,reply
                 );

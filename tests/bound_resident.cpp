@@ -198,6 +198,20 @@ void run(
 
     const bool seeded=seeded_mode!=nullptr;
 
+    const auto* unacked_mode=
+        std::getenv("BK_PRIVATE_UNACKED_CRASH");
+
+    const bool unacked=unacked_mode!=nullptr;
+
+    fr::check(
+        !unacked ||
+        (
+            seeded && long_run &&
+            std::string(unacked_mode)=="1"
+        ),
+        "Invalid private unacknowledged crash mode"
+    );
+
     fr::check(
         !seeded ||
         (long_run && std::string(seeded_mode)=="1"),
@@ -775,8 +789,42 @@ void run(
                 );
             }
 
+            const bool awaiting_crash=
+                unacked &&
+                recovery==Recovery::crash &&
+                position==9 &&
+                stage==0;
+
+            if (awaiting_crash) {
+
+                const auto state=store.snapshot();
+                const auto& execution=state.get(identity);
+
+                fr::check(
+                    state.sequence()==11 &&
+                    execution.output_count==1 &&
+                    execution.position()==9 &&
+                    execution.phase==ej::Phase::ready &&
+                    dispatch[0]->position()==9 &&
+                    dispatch[1]->position()==9 &&
+                    dispatch[2]->position()==9 &&
+                    registry.snapshot(fr::tick())
+                        .outstanding_reservations==3,
+                    "Unexpected unresolved operation boundary"
+                );
+
+                std::cout
+                    <<"UNACKNOWLEDGED_FORWARD_DISPATCH_STARTED: PASSED"
+                    <<std::endl;
+            }
+
             auto result=perform(
                 stage,operation,input.get()
+            );
+
+            fr::check(
+                !awaiting_crash,
+                "Withheld operation unexpectedly returned"
             );
 
             fr::check(
@@ -792,6 +840,7 @@ void run(
             // have not yet executed that position.
             if (
                 seeded &&
+                !unacked &&
                 recovery==Recovery::crash &&
                 position==9 &&
                 stage==0
@@ -1518,20 +1567,97 @@ void supervise_restart(
 
     pid_t waited;
 
-    do {
+    const bool unacked=
+        std::getenv("BK_PRIVATE_UNACKED_CRASH")!=nullptr;
 
-        waited=::waitpid(
-            controller,&status,WUNTRACED
+    int stop_signal=0;
+
+    if (unacked) {
+
+        bool withheld=false;
+
+        const auto boundary_deadline=
+            tr::Clock::now()+150s;
+
+        const std::string marker=
+            "BOUND_ACK_WITHHELD incarnation=1 epoch=1 "
+            "reservation=1 stage=0 sequence=12 position=10";
+
+        while (tr::Clock::now()<boundary_deadline) {
+
+            do {
+
+                waited=::waitpid(
+                    controller,&status,WNOHANG|WUNTRACED
+                );
+
+            } while (waited<0 && errno==EINTR);
+
+            fr::check(
+                waited==0,
+                "Controller exited or stopped before unresolved boundary"
+            );
+
+            const auto lines=ps::log_lines(
+                output/"worker-0.log"
+            );
+
+            if (
+                std::count(
+                    lines.begin(),lines.end(),marker
+                )==1
+            ) {
+
+                withheld=true;
+                break;
+            }
+
+            std::this_thread::sleep_for(20ms);
+        }
+
+        fr::check(
+            withheld,
+            "Withheld acknowledgement boundary not reached"
         );
 
-    } while (waited<0 && errno==EINTR);
+        const auto journal=
+            output/"journal/execution.journal";
 
-    fr::check(
-        waited==controller && WIFSTOPPED(status),
-        "Controller did not reach crash boundary"
-    );
+        fr::check(
+            fs::file_size(journal)==11U*680U,
+            "Unexpected commitment at unresolved boundary"
+        );
 
-    const auto stop_signal=WSTOPSIG(status);
+        fr::check(
+            fs::copy_file(
+                journal,output/"crash-boundary.journal"
+            ),
+            "Cannot preserve actual pre-crash journal"
+        );
+
+        std::cout
+            <<"PRE_CRASH_JOURNAL_CAPTURED: PASSED"
+            <<std::endl
+            <<"UNACKNOWLEDGED_FORWARD_BOUNDARY: PASSED"
+            <<std::endl;
+
+    } else {
+
+        do {
+
+            waited=::waitpid(
+                controller,&status,WUNTRACED
+            );
+
+        } while (waited<0 && errno==EINTR);
+
+        fr::check(
+            waited==controller && WIFSTOPPED(status),
+            "Controller did not reach crash boundary"
+        );
+
+        stop_signal=WSTOPSIG(status);
+    }
 
     // Only the exact child created above can be killed.
     fr::check(
@@ -1546,7 +1672,7 @@ void supervise_restart(
     } while (waited<0 && errno==EINTR);
 
     fr::check(
-        stop_signal==SIGSTOP &&
+        (unacked || stop_signal==SIGSTOP) &&
         waited==controller &&
         WIFSIGNALED(status) &&
         WTERMSIG(status)==SIGKILL,

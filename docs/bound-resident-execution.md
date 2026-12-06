@@ -125,3 +125,34 @@ This tests an unfinished distributed forward with
 one acknowledged partition. It does not claim that
 the controller was killed during an unacknowledged
 remote operation or an active neural compute kernel.
+
+
+## Unacknowledged remote operation recovery
+
+The existing test-only resident fault worker supports
+BK_PRIVATE_UNACKED_CRASH=1 in its seeded restart fixture.
+
+At incarnation one, stage zero executes position nine
+and transmits the actual activation tensor. The worker
+completes its local binding guard, but stops before
+transmitting the authenticated bound acknowledgement.
+
+The surviving controller supervisor observes the exact
+test boundary, captures the still-unchanged eleven-record
+journal, kills its own controller child and verifies all
+old worker process exits. No PID supplied by a remote
+worker or user is used as a termination target.
+
+Recovery restores the first committed output and sampler
+state, obtains fresh reservations, reconstructs the
+committed prefix and repeats the unfinished selection.
+
+Acceptance requires exact agreement with the previously
+accepted seeded references and journal chains, with no
+second commitment under the original incarnation.
+
+The fault is compiled exclusively under the existing
+BRAINKOALA_RESIDENT_TEST_FAULTS definition. Production
+worker behavior is unchanged by the conditional branch.
+This fixture does not establish a crash during an active
+neural compute kernel or remote-machine cleanup proof.
