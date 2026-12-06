@@ -16,6 +16,12 @@ namespace reg=registration;
 
 using Byte=std::byte;
 
+enum class Transition {
+    none,
+    promote,
+    replay_open
+};
+
 struct Envelope final {
 
     ej::Identity identity{};
@@ -25,6 +31,8 @@ struct Envelope final {
     std::uint32_t stage=0;
 
     rw::Command command{};
+
+    Transition transition=Transition::none;
 
     bool operator==(const Envelope&) const=default;
 };
@@ -51,7 +59,10 @@ inline void validate(const Envelope& value) {
         ej::valid_ticket(ticket) &&
         value.incarnation>0 &&
         value.stage<ej::execution_stages &&
-        ticket.allocation==fl::Allocation::active &&
+        (
+            ticket.allocation==fl::Allocation::active ||
+            ticket.allocation==fl::Allocation::standby
+        ) &&
         ticket.resources.cpu_threads==1 &&
         ticket.resources.memory_bytes==
             reg::stage_memory[value.stage] &&
@@ -59,6 +70,34 @@ inline void validate(const Envelope& value) {
         ticket.owner.epoch==command.epoch &&
         value.identity.model==command.model,
         "Invalid durable resident ownership envelope"
+    );
+
+    const bool standby=
+        ticket.allocation==fl::Allocation::standby;
+
+    rw::check(
+        value.transition==Transition::none ||
+        (
+            !standby &&
+            command.kind==rw::Kind::open &&
+            (
+                value.transition==Transition::promote ||
+                value.transition==Transition::replay_open
+            )
+        ),
+        "Invalid explicit bound ownership transition"
+    );
+
+    rw::check(
+        !standby ||
+        (
+            value.transition==Transition::none &&
+            (
+                command.kind==rw::Kind::load ||
+                command.kind==rw::Kind::unload
+            )
+        ),
+        "Standby cannot open or execute a neural session"
     );
 
     if (command.kind==rw::Kind::load) {
@@ -100,10 +139,19 @@ inline rw::Record prefix(
     bytes[0]=Byte{'B'};
     bytes[1]=Byte{'K'};
     bytes[2]=Byte{'B'};
-    bytes[3]=Byte{'1'};
+    const unsigned extension=
+        value.reservation.allocation==fl::Allocation::standby
+            ? 1U
+            : value.transition==Transition::promote
+                ? 2U
+                : value.transition==Transition::replay_open
+                    ? 3U : 0U;
+
+    bytes[3]=extension==0 ? Byte{'1'} : Byte{'2'};
 
     bytes[4]=reply ? Byte{2} : Byte{1};
-    bytes[5]=Byte{1};
+    bytes[5]=extension==0 ? Byte{1} : Byte{2};
+    bytes[6]=static_cast<Byte>(extension);
 
     reg::detail::put(
         bytes,8,8,value.incarnation
@@ -143,8 +191,9 @@ inline rw::Record prefix(
         bytes.begin()+80
     );
 
-    // Active allocation is implicit in this version.
-    // Bytes 6-7, 28-31 and 112-127 remain zero.
+    // Ordinary active commands retain canonical BKB1.
+    // BKB2 explicitly identifies standby and transitions.
+    // Bytes 7, 28-31 and 112-127 remain zero.
 
     return bytes;
 }
@@ -154,7 +203,10 @@ inline bool is_prefix(const rw::Record& bytes) noexcept {
     return bytes[0]==Byte{'B'} &&
            bytes[1]==Byte{'K'} &&
            bytes[2]==Byte{'B'} &&
-           bytes[3]==Byte{'1'};
+           (
+               bytes[3]==Byte{'1'} ||
+               bytes[3]==Byte{'2'}
+           );
 }
 
 inline Packet encode(const Envelope& value) {
@@ -191,7 +243,22 @@ inline Envelope decode(const Packet& packet) {
     value.reservation.resources.cpu_threads=
         reg::detail::get(packet.prefix,40,8);
 
-    value.reservation.allocation=fl::Allocation::active;
+    const auto extension=
+        std::to_integer<unsigned>(packet.prefix[6]);
+
+    rw::check(extension<=3,"Invalid BKB2 extension");
+
+    value.reservation.allocation=
+        extension==1
+            ? fl::Allocation::standby
+            : fl::Allocation::active;
+
+    value.transition=
+        extension==2
+            ? Transition::promote
+            : extension==3
+                ? Transition::replay_open
+                : Transition::none;
 
     std::copy_n(
         packet.prefix.begin()+48,
@@ -303,7 +370,27 @@ public:
             "Obsolete bound connection or command sequence"
         );
 
-        if (bound_) {
+        if (value.transition==Transition::promote) {
+
+            rw::check(
+                bound_.has_value() &&
+                phase_==Phase::loaded &&
+                bound_->reservation.allocation==
+                    fl::Allocation::standby &&
+                value.reservation.allocation==
+                    fl::Allocation::active &&
+                bound_->identity==value.identity &&
+                bound_->stage==value.stage &&
+                bound_->reservation.owner==
+                    value.reservation.owner &&
+                bound_->reservation.resources==
+                    value.reservation.resources &&
+                value.reservation.serial>
+                    bound_->reservation.serial,
+                "Invalid prepared standby promotion"
+            );
+
+        } else if (bound_) {
 
             rw::check(
                 bound_->identity==value.identity &&
@@ -329,7 +416,14 @@ public:
             case rw::Kind::open:
 
                 rw::check(
-                    phase_==Phase::loaded,
+                    (
+                        phase_==Phase::loaded &&
+                        value.transition!=Transition::replay_open
+                    ) ||
+                    (
+                        phase_==Phase::closed &&
+                        value.transition==Transition::replay_open
+                    ),
                     "Invalid bound session open"
                 );
 
@@ -402,9 +496,15 @@ public:
                 case rw::Kind::open:
 
                     rw::check(
-                        reply.result>0,
-                        "Invalid bound session serial"
+                        reply.result>session_serial_,
+                        "Invalid or obsolete bound session serial"
                     );
+
+                    if (
+                        value.transition==Transition::promote
+                    ) {
+                        bound_=value;
+                    }
 
                     session_serial_=reply.result;
                     position_=0;

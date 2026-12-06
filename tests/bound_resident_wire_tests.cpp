@@ -134,7 +134,21 @@ void codec() {
     invalid=load;
     invalid.reservation.allocation=fl::Allocation::standby;
 
-    rejects([&] { (void)bw::encode(invalid); });
+    const auto standby_packet=bw::encode(invalid);
+
+    check(
+        standby_packet.prefix[3]==std::byte{'2'} &&
+        standby_packet.prefix[5]==std::byte{2} &&
+        standby_packet.prefix[6]==std::byte{1} &&
+        bw::decode(standby_packet)==invalid,
+        "Canonical standby envelope failed"
+    );
+
+    auto downgraded=standby_packet;
+    downgraded.prefix[3]=std::byte{'1'};
+    downgraded.prefix[5]=std::byte{1};
+
+    rejects([&] { (void)bw::decode(downgraded); });
 
     invalid=load;
     ++invalid.reservation.resources.memory_bytes;
@@ -309,6 +323,165 @@ void lifecycle() {
     std::cout<<"AMBIGUOUS COMMAND FAIL-CLOSED: PASSED\n";
 }
 
+
+void standby_lifecycle() {
+
+    auto standby=initial();
+    standby.reservation.allocation=fl::Allocation::standby;
+
+    const auto premature_open=command(
+        standby,rw::Kind::open,2,128
+    );
+
+    const auto premature_execute=command(
+        standby,rw::Kind::execute,2,0,1,1
+    );
+
+    rejects([&] { (void)bw::encode(premature_open); });
+    rejects([&] { (void)bw::encode(premature_execute); });
+
+    auto active=standby;
+    active.reservation.allocation=fl::Allocation::active;
+    ++active.reservation.serial;
+
+    auto promotion=command(
+        active,rw::Kind::open,2,128
+    );
+    promotion.transition=bw::Transition::promote;
+
+    const auto packet=bw::encode(promotion);
+
+    check(
+        packet.prefix[3]==std::byte{'2'} &&
+        packet.prefix[6]==std::byte{2} &&
+        bw::decode(packet)==promotion,
+        "Promotion codec failed"
+    );
+
+    bw::Guard guard(
+        standby.reservation.owner,
+        standby.incarnation,
+        standby.identity.model
+    );
+
+    auto early=promotion;
+    early.command.sequence=1;
+
+    rejects([&] { guard.verify(early); });
+
+    guard.complete(standby,{false,100,100});
+
+    auto invalid=promotion;
+    invalid.transition=bw::Transition::none;
+    rejects([&] { guard.verify(invalid); });
+
+    invalid=promotion;
+    invalid.reservation.serial=standby.reservation.serial;
+    rejects([&] { guard.verify(invalid); });
+
+    invalid=promotion;
+    invalid.identity.session[0]=std::byte{99};
+    invalid.command.session=invalid.identity.session;
+    rejects([&] { guard.verify(invalid); });
+
+    const rw::Reply opened{false,1,200};
+    const auto acknowledgement=bw::encode_reply(
+        promotion,opened
+    );
+
+    check(
+        bw::decode_reply(
+            acknowledgement,promotion
+        )==opened,
+        "Promotion acknowledgement failed"
+    );
+
+    invalid=promotion;
+    ++invalid.reservation.serial;
+
+    rejects([&] {
+        (void)bw::decode_reply(
+            acknowledgement,invalid
+        );
+    });
+
+    guard.complete(promotion,opened);
+
+    check(
+        guard.position()==0,
+        "Promoted worker has unexpected session position"
+    );
+
+    const auto execute=command(
+        active,rw::Kind::execute,3,0,1,1
+    );
+
+    auto obsolete=execute;
+    obsolete.reservation=standby.reservation;
+    rejects([&] { guard.verify(obsolete); });
+
+    guard.complete(execute,{false,1,200});
+
+    const auto close=command(
+        active,rw::Kind::close,4,0,0,1
+    );
+
+    guard.complete(close,{false,0,100});
+
+    auto reopen=command(
+        active,rw::Kind::open,5,128
+    );
+
+    rejects([&] { guard.verify(reopen); });
+
+    reopen.transition=bw::Transition::replay_open;
+
+    const auto reopening=bw::encode(reopen);
+
+    check(
+        reopening.prefix[6]==std::byte{3} &&
+        bw::decode(reopening)==reopen,
+        "Replay-open codec failed"
+    );
+
+    guard.complete(reopen,{false,2,200});
+
+    check(
+        guard.position()==0,
+        "Reopened session did not reset position"
+    );
+
+    auto replay=command(
+        active,rw::Kind::execute,6,0,1,1
+    );
+
+    rejects([&] { guard.verify(replay); });
+
+    replay.command.serial=2;
+    guard.complete(replay,{false,1,200});
+
+    // An unused standby can unload without promotion.
+    bw::Guard abandoned(
+        standby.reservation.owner,
+        standby.incarnation,
+        standby.identity.model
+    );
+
+    abandoned.complete(standby,{false,100,100});
+
+    const auto unload=command(
+        standby,rw::Kind::unload,2
+    );
+
+    abandoned.complete(unload,{false,0,0});
+
+    rejects([&] { abandoned.verify(promotion); });
+
+    std::cout<<"BKB2 STANDBY CODEC AND EXECUTION DENIAL: PASSED\n";
+    std::cout<<"EXPLICIT STANDBY PROMOTION FENCING: PASSED\n";
+    std::cout<<"EXPLICIT REPLAY REOPEN AND SESSION FENCING: PASSED\n";
+}
+
 } // namespace
 
 int main() {
@@ -317,6 +490,7 @@ int main() {
 
         codec();
         lifecycle();
+        standby_lifecycle();
 
         return EXIT_SUCCESS;
 

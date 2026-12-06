@@ -60,7 +60,11 @@ inline void authorize(
         live->epoch==ticket.owner.epoch &&
         live->reservation &&
         *live->reservation==ticket &&
-        live->state==fl::State::active &&
+        live->state==(
+            ticket.allocation==fl::Allocation::standby
+                ? fl::State::standby
+                : fl::State::active
+        ) &&
         live->offer.enabled &&
         !live->offer.draining &&
         fl::fits(ticket.resources,live->offer.physical) &&
@@ -91,6 +95,20 @@ inline void authorize(
         state.active_route_complete(envelope.identity),
         "Durable active execution route incomplete"
     );
+
+    // Standby preparation may load model weights while
+    // the active route is ready or reconstructing. It
+    // cannot open a session or execute tokens.
+    if (ticket.allocation==fl::Allocation::standby) {
+
+        rw::check(
+            command.kind==rw::Kind::load &&
+            envelope.transition==bw::Transition::none,
+            "Standby preparation authorization rejected"
+        );
+
+        return;
+    }
 
     if (
         command.kind==rw::Kind::load ||

@@ -517,6 +517,331 @@ void authorization() {
     std::cout<<"EXACT TERMINAL CLEANUP AUTHORIZATION: PASSED\n";
 }
 
+
+void standby_authorization() {
+
+    Temp directory;
+
+    es::Store store(
+        directory.path(),
+        es::OpenMode::create_new
+    );
+
+    df::JournalPersistence persistence(store);
+
+    const fl::Resources capacity{
+        1024*reg::mib,4
+    };
+
+    std::array<fl::Enrollment,4> roster{};
+
+    for (std::size_t i=0;i<roster.size();++i) {
+        roster[i]={
+            id(static_cast<unsigned>(i)+1),
+            id(static_cast<unsigned>(i)+20),
+            capacity
+        };
+    }
+
+    fl::Registry registry(roster,15,&persistence);
+
+    const fl::Offer offer{
+        capacity,capacity,capacity,true,false
+    };
+
+    const ej::Identity identity{
+        id(40),id(41),digest(42)
+    };
+
+    ej::Begin spec{};
+    spec.seed=11;
+    spec.eos=2;
+    spec.output_limit=3;
+    spec.prompt_count=3;
+    spec.prefill_rows=2;
+    spec.prompt[0]=1;
+    spec.prompt[1]=42;
+    spec.prompt[2]=123;
+
+    append(store,identity,spec);
+
+    std::array<fl::Reservation,4> tickets{};
+
+    for (std::size_t i=0;i<4;++i) {
+
+        const auto connection=registry.connect(
+            roster[i].device,offer,0
+        );
+
+        check(
+            connection.has_value(),
+            "Standby fixture connection failed"
+        );
+
+        const auto stage=static_cast<std::uint32_t>(
+            i==3 ? 1 : i
+        );
+
+        const auto ticket=registry.reserve(
+            *connection,
+            {reg::stage_memory[stage],1},
+            i==3
+                ? fl::Allocation::standby
+                : fl::Allocation::active,
+            0
+        );
+
+        check(
+            ticket.has_value(),
+            "Standby fixture reservation failed"
+        );
+
+        tickets[i]=*ticket;
+
+        if (i<3) {
+            persistence.bind_execution(
+                identity,*ticket,stage
+            );
+        }
+    }
+
+    bw::Guard standby(
+        tickets[3].owner,1,identity.model
+    );
+
+    const auto load=envelope(
+        identity,tickets[3],1,
+        rw::Kind::load,1,
+        1,reg::stage_memory[1]
+    );
+
+    rejects([&] {
+        ba::authorize(
+            persistence,registry,standby,load,0
+        );
+    });
+
+    persistence.bind_execution(identity,tickets[3],1);
+
+    // Metadata-only Ready fixture. Actual neural replay
+    // and validated output digests are tested separately.
+    append(store,identity,ej::Ready{
+        3,11,digest(10)
+    });
+
+    ba::authorize(
+        persistence,registry,standby,load,0
+    );
+
+    standby.complete(load,{false,100,100});
+
+    auto forbidden=envelope(
+        identity,tickets[3],1,
+        rw::Kind::open,2,128
+    );
+
+    rejects([&] {
+        ba::authorize(
+            persistence,registry,standby,forbidden,0
+        );
+    });
+
+    auto forged=tickets[3];
+    forged.allocation=fl::Allocation::active;
+    ++forged.serial;
+
+    auto early=envelope(
+        identity,forged,1,
+        rw::Kind::open,2,128
+    );
+
+    early.transition=bw::Transition::promote;
+
+    rejects([&] {
+        ba::authorize(
+            persistence,registry,standby,early,0
+        );
+    });
+
+    check(
+        registry.disconnect(tickets[1].owner,1),
+        "Primary disconnect failed"
+    );
+
+    check(
+        registry.snapshot(1).outstanding_reservations==4,
+        "Disconnect prematurely released reservation"
+    );
+
+    const auto promoted=registry.promote_standby(
+        tickets[3],1
+    );
+
+    check(
+        promoted &&
+        promoted->serial>tickets[3].serial &&
+        promoted->allocation==fl::Allocation::active,
+        "Durable standby promotion failed"
+    );
+
+    const auto state=store.snapshot();
+
+    check(
+        state.get(identity).phase==ej::Phase::needs_replay &&
+        !state.binding_current(identity,tickets[1],1) &&
+        !state.binding_current(identity,tickets[3],1) &&
+        state.binding_current(identity,*promoted,1) &&
+        state.active_route_complete(identity),
+        "Durable promotion did not fence obsolete ownership"
+    );
+
+    auto opened=envelope(
+        identity,*promoted,1,
+        rw::Kind::open,2,128
+    );
+
+    rejects([&] {
+        ba::authorize(
+            persistence,registry,standby,opened,1
+        );
+    });
+
+    opened.transition=bw::Transition::promote;
+
+    ba::authorize(
+        persistence,registry,standby,opened,1
+    );
+
+    standby.complete(opened,{false,1,200});
+
+    const auto replay=envelope(
+        identity,*promoted,1,
+        rw::Kind::execute,3,0,2,1
+    );
+
+    ba::authorize(
+        persistence,registry,standby,replay,1
+    );
+
+    standby.complete(replay,{false,2,200});
+
+    auto wrong=replay;
+    wrong.command.sequence=4;
+    wrong.command.argument=2;
+    wrong.command.extra=2;
+
+    rejects([&] {
+        ba::authorize(
+            persistence,registry,standby,wrong,1
+        );
+    });
+
+    const auto remaining=envelope(
+        identity,*promoted,1,
+        rw::Kind::execute,4,2,1,1
+    );
+
+    ba::authorize(
+        persistence,registry,standby,remaining,1
+    );
+
+    standby.complete(remaining,{false,3,200});
+
+    // Synthetic cleanup proof for this metadata fixture
+    // only, not a remote-process termination assertion.
+    check(
+        registry.confirm_stopped(tickets[1]),
+        "Old primary fixture cleanup failed"
+    );
+
+    check(
+        !registry.confirm_stopped(tickets[3]),
+        "Obsolete standby ticket released active allocation"
+    );
+
+    append(store,identity,ej::Ready{
+        3,11,digest(10)
+    });
+
+    const auto close=envelope(
+        identity,*promoted,1,
+        rw::Kind::close,5,0,0,1
+    );
+
+    ba::authorize(
+        persistence,registry,standby,close,1
+    );
+
+    standby.complete(close,{false,0,100});
+
+    auto reopen=envelope(
+        identity,*promoted,1,
+        rw::Kind::open,6,128
+    );
+
+    reopen.transition=bw::Transition::replay_open;
+
+    rejects([&] {
+        ba::authorize(
+            persistence,registry,standby,reopen,1
+        );
+    });
+
+    // A ready execution cannot arbitrarily reset its
+    // resident session. An authorized route change must
+    // first place it into needs_replay.
+    check(
+        registry.confirm_stopped(tickets[0]),
+        "Fixture route invalidation failed"
+    );
+
+    check(
+        store.snapshot().get(identity).phase==
+            ej::Phase::needs_replay,
+        "Expected durable replay phase"
+    );
+
+    rejects([&] {
+        ba::authorize(
+            persistence,registry,standby,reopen,1
+        );
+    });
+
+    // Incomplete routes remain unauthorized.
+    const auto replacement=registry.reserve(
+        tickets[0].owner,
+        tickets[0].resources,
+        fl::Allocation::active,1
+    );
+
+    check(
+        replacement.has_value(),
+        "Fixture route reassignment failed"
+    );
+
+    persistence.bind_execution(identity,*replacement,0);
+
+    ba::authorize(
+        persistence,registry,standby,reopen,1
+    );
+
+    standby.complete(reopen,{false,2,200});
+
+    check(
+        standby.position()==0,
+        "Authorized replay session did not reset"
+    );
+
+    check(
+        store.snapshot().get(identity).output_count==0,
+        "Metadata-only test created output commitments"
+    );
+
+    std::cout<<"DURABLE STANDBY PREPARATION AUTHORIZATION: PASSED\n";
+    std::cout<<"DURABLE PROMOTION AND OBSOLETE TICKET REJECTION: PASSED\n";
+    std::cout<<"REPLAY REOPEN REQUIRES COMPLETE REPLAY ROUTE: PASSED\n";
+}
+
 } // namespace
 
 int main() {
@@ -524,6 +849,7 @@ int main() {
     try {
 
         authorization();
+        standby_authorization();
 
         return EXIT_SUCCESS;
 

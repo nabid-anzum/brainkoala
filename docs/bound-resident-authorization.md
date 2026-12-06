@@ -50,3 +50,43 @@ unbound resident traffic.
 
 No durable model execution or distributed crash replay
 acceptance is claimed by this milestone.
+
+
+## Explicit standby and replay transitions
+
+Canonical active BKB1 commands remain unchanged. BKB2
+uses the same two bounded records, with extension byte
+6 identifying standby (1), promoted open (2), and
+replay open (3). Noncanonical encodings fail closed.
+
+A standby may load or unload its model weights, but
+cannot open a neural session or execute token positions.
+The controller must verify the exact durable binding,
+live reservation, consent and lease.
+
+Promotion requires a prepared standby on the same
+authenticated connection, execution, model partition
+and resource allocation, with a strictly newer active
+reservation serial. The controller authorizes this
+against the newly promoted durable binding.
+
+The worker updates its bound ownership only after a
+successful promoted-open acknowledgement. Old standby
+tickets cannot authorize further work.
+
+A surviving active worker can explicitly reopen its
+closed session only while the journal requires replay
+and the complete active route is present. A new local
+session serial fences previously issued operations.
+
+Ordinary active open cannot silently reopen a session.
+No prepared standby may execute before promotion.
+
+The portable guard tests use synthetic acknowledgements.
+The Store/Registry tests exercise actual persistent
+ownership transitions but are metadata fixtures.
+Live four-worker preparation, failure, promotion and
+numerical replay are a separate acceptance milestone.
+
+Mixed-version capability negotiation and independent
+remote cleanup proof remain future work.
