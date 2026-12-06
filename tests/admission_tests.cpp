@@ -419,6 +419,44 @@ void cancellation_and_stale_cleanup() {
         << "Cancellation and stale cleanup fencing: PASSED\n";
 }
 
+// Use the widely supported std::thread API rather
+// than requiring std::jthread from the standard library.
+// The caller's captured state remains alive until every
+// successfully launched thread has been joined.
+template<class Action>
+void run_parallel(std::size_t count, Action action) {
+
+    std::vector<std::thread> threads;
+    threads.reserve(count);
+
+    try {
+
+        for (std::size_t i=0;i<count;++i) {
+
+            threads.emplace_back([&action,i] {
+                action(i);
+            });
+        }
+
+    } catch (...) {
+
+        // If a later thread cannot be created, join
+        // all earlier threads before propagating failure.
+        for (auto& thread:threads) {
+
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+
+        throw;
+    }
+
+    for (auto& thread:threads) {
+        thread.join();
+    }
+}
+
 void concurrent_admission() {
 
     adm::Controller controller({
@@ -427,19 +465,14 @@ void concurrent_admission() {
 
     std::array<adm::SubmitResult,8> submissions{};
 
-    std::vector<std::jthread> threads;
 
-    for (std::size_t i=0;i<submissions.size();++i) {
+    run_parallel(submissions.size(),[&](std::size_t i) {
 
-        threads.emplace_back([&,i] {
+        submissions[i]=controller.submit(
+            request(1,1,1)
+        );
 
-            submissions[i]=controller.submit(
-                request(1,1,1)
-            );
-        });
-    }
-
-    threads.clear();
+    });
 
     const auto accepted=std::count_if(
         submissions.begin(),submissions.end(),
@@ -483,15 +516,11 @@ void concurrent_admission() {
         std::optional<adm::Dispatch>,8
     > dispatched{};
 
-    for (std::size_t i=0;i<dispatched.size();++i) {
+    run_parallel(dispatched.size(),[&](std::size_t i) {
 
-        threads.emplace_back([&,i] {
+        dispatched[i]=controller.admit_next();
 
-            dispatched[i]=controller.admit_next();
-        });
-    }
-
-    threads.clear();
+    });
 
     std::vector<adm::Ticket> active;
 
