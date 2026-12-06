@@ -1153,3 +1153,11 @@ if(BRAINKOALA_ENABLE_TLS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BUILD_TESTIN
     endforeach()
 
 endif()
+
+
+if(TARGET bk_fleet_connection_tests AND TARGET brainkoala_execution_store)
+    target_link_libraries(
+        bk_fleet_connection_tests PRIVATE
+        brainkoala_execution_store
+    )
+endif()

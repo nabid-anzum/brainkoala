@@ -94,6 +94,7 @@ struct DurableSnapshot final {
     std::array<DurableEntry,maximum_devices> entries{};
     std::size_t count=0;
     std::uint64_t next_serial=1;
+    std::uint64_t controller_incarnation=0;
 };
 
 class Persistence {
@@ -289,6 +290,11 @@ public:
                 persistence_->restore(enrollments)
             );
         }
+    }
+
+    // Zero denotes the explicitly nondurable registry.
+    std::uint64_t controller_incarnation() const noexcept {
+        return controller_incarnation_;
     }
 
     Registry(const Registry&)=delete;
@@ -916,7 +922,8 @@ private:
 
         if (
             recovered.count>count_ ||
-            recovered.next_serial==0
+            recovered.next_serial==0 ||
+            recovered.controller_incarnation==0
         ) {
             throw std::invalid_argument(
                 "Invalid recovered fleet ownership"
@@ -971,6 +978,8 @@ private:
         }
 
         next_serial_=recovered.next_serial;
+        controller_incarnation_=
+            recovered.controller_incarnation;
     }
 
     void advance(Tick now) {
@@ -1112,6 +1121,7 @@ private:
 
     const Tick lease_seconds_;
     Persistence* persistence_;
+    std::uint64_t controller_incarnation_=0;
 
     std::mutex mutex_;
 

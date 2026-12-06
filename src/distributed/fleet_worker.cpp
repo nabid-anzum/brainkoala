@@ -24,7 +24,8 @@ int main(int argc,char** argv) {
         const std::string fault=argv[6];
 
         fr::check(
-            fault=="replay" || fault=="obsolete",
+            fault=="replay" || fault=="obsolete" ||
+            fault=="incarnation" || fault=="downgrade",
             "Unsupported fleet test fault"
         );
 
@@ -117,10 +118,12 @@ int main(int argc,char** argv) {
         );
 
         const auto epoch=welcome.epoch;
+        const auto incarnation=welcome.incarnation;
 
         std::cout
             << "FLEET_CONNECTED identity=" << identity
             << " epoch=" << epoch
+            << " incarnation=" << incarnation
             << " pid=" << ::getpid()
             << std::endl;
 
@@ -163,6 +166,11 @@ int main(int argc,char** argv) {
                 brainkoala::distributed::link_probe_runtime;
 
             if (cw::is_record(raw)) {
+
+                fr::check(
+                    incarnation==0,
+                    "Durable resident commands require execution binding"
+                );
 
                 fr::check(
                     !resident_started &&
@@ -262,6 +270,11 @@ int main(int argc,char** argv) {
             if (lp::is_probe(raw)) {
 
                 fr::check(
+                    incarnation==0,
+                    "Durable resident commands require execution binding"
+                );
+
+                fr::check(
                     !executor.loaded() &&
                     !calibrator,
                     "Probes require an idle unloaded worker"
@@ -319,6 +332,11 @@ int main(int argc,char** argv) {
             ) {
 
                 fr::check(
+                    incarnation==0,
+                    "Durable resident commands require execution binding"
+                );
+
+                fr::check(
                     !calibrator &&
                     !calibration_state.active(),
                     "Resident execution during calibration"
@@ -349,6 +367,7 @@ int main(int argc,char** argv) {
                     std::numeric_limits<std::uint64_t>::max() &&
                 message.device==device &&
                 message.epoch==epoch &&
+                message.incarnation==incarnation &&
                 message.sequence==sequence+1,
                 "Obsolete or invalid fleet poll"
             );
@@ -386,7 +405,8 @@ int main(int argc,char** argv) {
                     channel,
                     {
                         fc::Kind::stopped,
-                        device,epoch,message.sequence,{}
+                        device,epoch,message.sequence,{},
+                        incarnation
                     },
                     operation
                 );
@@ -412,7 +432,8 @@ int main(int argc,char** argv) {
 
             fc::Message reply{
                 fc::Kind::update,
-                device,epoch,message.sequence,offer
+                device,epoch,message.sequence,offer,
+                incarnation
             };
 
 #ifdef BRAINKOALA_FLEET_TEST_FAULTS
@@ -422,6 +443,24 @@ int main(int argc,char** argv) {
                 if (fault=="replay") {
 
                     reply.sequence=1;
+
+                } else if (fault=="incarnation") {
+
+                    fr::check(
+                        incarnation>1,
+                        "Incarnation fault requires restart"
+                    );
+
+                    reply.incarnation=incarnation-1;
+
+                } else if (fault=="downgrade") {
+
+                    fr::check(
+                        incarnation>0,
+                        "Downgrade fault requires durable control"
+                    );
+
+                    reply.incarnation=0;
 
                 } else {
 
@@ -444,7 +483,7 @@ int main(int argc,char** argv) {
 
             const fc::Message expected{
                 fc::Kind::accepted,
-                device,epoch,message.sequence,{}
+                device,epoch,message.sequence,{},incarnation
             };
 
             fr::check(

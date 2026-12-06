@@ -800,7 +800,9 @@ public:
     }
 
     fl::DurableSnapshot fleet_snapshot() const noexcept {
-        return fleet_state_;
+        auto result=fleet_state_;
+        result.controller_incarnation=incarnation_;
+        return result;
     }
 
     const Execution& get(const Identity& identity) const {

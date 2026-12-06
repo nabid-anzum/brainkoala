@@ -28,6 +28,7 @@ struct Message final {
     std::uint64_t epoch=0;
     std::uint64_t sequence=0;
     fl::Offer offer{};
+    std::uint64_t incarnation=0;
 
     bool operator==(const Message&) const=default;
 };
@@ -51,7 +52,8 @@ inline void validate(const Message& value) {
 
             guard(
                 value.epoch==0 &&
-                value.sequence==0,
+                value.sequence==0 &&
+                value.incarnation==0,
                 "Invalid fleet hello binding"
             );
 
@@ -61,7 +63,8 @@ inline void validate(const Message& value) {
 
             guard(
                 value.epoch==0 &&
-                value.sequence==0,
+                value.sequence==0 &&
+                value.incarnation==0,
                 "Invalid fleet rejection binding"
             );
 
@@ -126,13 +129,16 @@ inline Record encode(const Message& value) {
     result[0]=static_cast<Byte>('B');
     result[1]=static_cast<Byte>('K');
     result[2]=static_cast<Byte>('F');
-    result[3]=static_cast<Byte>('1');
+    result[3]=static_cast<Byte>(
+        value.incarnation==0 ? '1' : '2'
+    );
 
     result[4]=static_cast<Byte>(
         static_cast<unsigned>(value.kind)
     );
 
-    result[5]=Byte{1};
+    result[5]=
+        value.incarnation==0 ? Byte{1} : Byte{2};
 
     std::copy(
         value.device.begin(),value.device.end(),
@@ -171,6 +177,11 @@ inline Record encode(const Message& value) {
         (value.offer.draining ? 2U : 0U)
     );
 
+    // Bytes 89-95 and 104-127 remain reserved.
+    // Canonical decoding rejects a BKF1 record with
+    // a nonzero incarnation or a zero-incarnation BKF2.
+    reg::detail::put(result,96,8,value.incarnation);
+
     return result;
 }
 
@@ -190,6 +201,7 @@ inline Message decode(const Record& bytes) {
 
     value.epoch=reg::detail::get(bytes,24,8);
     value.sequence=reg::detail::get(bytes,32,8);
+    value.incarnation=reg::detail::get(bytes,96,8);
 
     value.offer.physical={
         reg::detail::get(bytes,40,8),

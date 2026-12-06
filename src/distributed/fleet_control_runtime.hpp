@@ -262,6 +262,7 @@ public:
     ) :
         registry_(registry),
         connection_(connection),
+        incarnation_(registry.controller_incarnation()),
         channel_(std::move(channel)) {}
 
     Peer(const Peer&)=delete;
@@ -269,6 +270,10 @@ public:
 
     const fl::Connection& connection() const noexcept {
         return connection_;
+    }
+
+    std::uint64_t incarnation() const noexcept {
+        return incarnation_;
     }
 
     PulseResult pulse() {
@@ -279,7 +284,10 @@ public:
             registry_,connection_.device
         );
 
-        if (!current.fresh) {
+        if (
+            !current.fresh ||
+            current.epoch!=connection_.epoch
+        ) {
 
             close();
 
@@ -303,7 +311,7 @@ public:
             fc::Kind::poll,
             connection_.device,
             connection_.epoch,
-            next,{}
+            next,{},incarnation_
         };
 
         try {
@@ -318,7 +326,8 @@ public:
                 message.kind!=fc::Kind::update ||
                 message.device!=connection_.device ||
                 message.epoch!=connection_.epoch ||
-                message.sequence!=next
+                message.sequence!=next ||
+                message.incarnation!=incarnation_
             ) {
 
                 close();
@@ -343,7 +352,7 @@ public:
                     fc::Kind::accepted,
                     connection_.device,
                     connection_.epoch,
-                    next,{}
+                    next,{},incarnation_
                 },
                 deadline
             );
@@ -371,6 +380,11 @@ public:
     // can outlive the current authenticated fleet lease.
     template<class Function>
     auto resident_operation(Function&& action) {
+
+        check(
+            incarnation_==0,
+            "Durable resident commands require execution binding"
+        );
 
         check(bool(channel_),"Missing live fleet channel");
 
@@ -414,7 +428,11 @@ public:
             registry_,connection_.device
         );
 
-        check(current.fresh,"Fleet connection expired");
+        check(
+            current.fresh &&
+            current.epoch==connection_.epoch,
+            "Fleet connection expired or obsolete"
+        );
 
         const auto deadline=std::min(
             deadline_for(current.lease_until),
@@ -431,7 +449,7 @@ public:
                     fc::Kind::stop,
                     connection_.device,
                     connection_.epoch,
-                    sequence,{}
+                    sequence,{},incarnation_
                 },
                 deadline
             );
@@ -440,7 +458,7 @@ public:
                 fc::Kind::stopped,
                 connection_.device,
                 connection_.epoch,
-                sequence,{}
+                sequence,{},incarnation_
             };
 
             check(
@@ -475,6 +493,7 @@ private:
 
     fl::Registry& registry_;
     fl::Connection connection_;
+    const std::uint64_t incarnation_;
     std::unique_ptr<tr::TlsChannel> channel_;
 
     std::uint64_t sequence_=0;
@@ -594,7 +613,8 @@ inline std::unique_ptr<Peer> accept_peer(
             {
                 fc::Kind::welcome,
                 connected->device,
-                connected->epoch,0,{}
+                connected->epoch,0,{},
+                registry.controller_incarnation()
             },
             deadline
         );
