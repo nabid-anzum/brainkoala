@@ -42,3 +42,52 @@ remote cleanup proof and controller-crash reconstruction
 remain separate requirements.
 
 No physical deployment or production readiness is implied.
+
+
+## Actual controller-crash reconstruction
+
+The private Linux restart fixture runs an uninterrupted
+two-token reference and a separate crash/recovery case.
+
+The crash controller durably commits the first generated
+token and then stops at that exact boundary. A surviving
+local subreaper sends SIGKILL to the controller and verifies
+its termination. Parent-death protection terminates its
+workers; the subreaper verifies the exact three descendant
+process exits before permitting reservation reconciliation.
+
+The surviving process never owned the old Store or model
+state. It opens the persisted journal in recovery mode,
+verifies the next controller incarnation and fenced old
+ownership, reconciles the independently reaped processes,
+and authenticates new workers with new epochs and tickets.
+
+All persisted prompt and output tokens are replayed. The
+reconstructed logits digest must equal the durable boundary
+digest before Ready is recorded and generation continues
+using the restored sampler state.
+
+The generated continuation is compared byte-for-byte with
+the uninterrupted reference. This tests a real controller
+process crash after a durable token commitment, using a
+trusted local supervisor within one physical VPS domain.
+
+This does not establish independent remote-machine cleanup
+proof, recovery during a partially completed next command,
+prepared standby support or production coordinator readiness.
+
+
+### Incarnation fencing
+
+Restart does not require setting the explicit fenced flag
+on every retained reservation binding. An old controller
+incarnation makes that binding noncurrent.
+
+The restart fixture verifies binding_current() is false
+for the exact retained ticket, rejects obsolete rebinding,
+and rejects Ready until a new active route is established
+and its actual replay digest has been validated.
+
+The F1 fixture initially confused explicit promotion
+fencing with incarnation-based fencing. The correction
+does not modify the production authorization predicate.
