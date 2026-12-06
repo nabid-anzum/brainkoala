@@ -1163,3 +1163,58 @@ if(TARGET bk_fleet_connection_tests AND TARGET brainkoala_execution_store)
         brainkoala_execution_store
     )
 endif()
+
+
+
+# Portable durable resident envelope and lifecycle.
+if(BUILD_TESTING)
+
+    add_executable(
+        brainkoala_bound_resident_wire_tests
+        tests/bound_resident_wire_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_bound_resident_wire_tests PRIVATE
+        brainkoala_core
+        brainkoala_protocol
+        Threads::Threads
+    )
+
+    bk_strict_warnings(brainkoala_bound_resident_wire_tests)
+
+    add_test(
+        NAME distributed.bound-resident-wire
+        COMMAND brainkoala_bound_resident_wire_tests
+    )
+
+endif()
+
+# Real exclusive Store and live Registry authorization.
+if(TARGET brainkoala_execution_store AND BUILD_TESTING)
+
+    add_executable(
+        brainkoala_bound_authorization_tests
+        tests/bound_authorization_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_bound_authorization_tests PRIVATE
+        brainkoala_execution_store
+        Threads::Threads
+    )
+
+    bk_strict_warnings(brainkoala_bound_authorization_tests)
+
+    add_test(
+        NAME distributed.bound-authorization
+        COMMAND brainkoala_bound_authorization_tests
+    )
+
+    set_tests_properties(
+        distributed.bound-authorization PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+        TIMEOUT 30
+    )
+
+endif()

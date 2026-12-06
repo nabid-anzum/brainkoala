@@ -139,6 +139,22 @@ public:
         append(ej::FleetStopped{reservation});
     }
 
+    ej::State authorization_snapshot(
+        const fl::Registry& registry
+    ) const {
+
+        if (
+            !healthy() ||
+            !registry.uses_persistence(*this)
+        ) {
+            throw std::invalid_argument(
+                "Authorization registry ownership mismatch"
+            );
+        }
+
+        return store_.snapshot();
+    }
+
     void bind_execution(
         const ej::Identity& identity,
         const fl::Reservation& reservation,

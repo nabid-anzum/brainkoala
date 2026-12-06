@@ -297,6 +297,14 @@ public:
         return controller_incarnation_;
     }
 
+    // Controller ownership checks must distinguish
+    // separate stores even if incarnation values match.
+    bool uses_persistence(
+        const Persistence& owner
+    ) const noexcept {
+        return persistence_==&owner;
+    }
+
     Registry(const Registry&)=delete;
     Registry& operator=(const Registry&)=delete;
 
