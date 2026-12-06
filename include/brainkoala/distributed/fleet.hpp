@@ -1,0 +1,677 @@
+#pragma once
+
+#include "brainkoala/protocol/frame.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <stdexcept>
+
+namespace brainkoala::distributed::fleet {
+
+using Id=protocol::Identifier;
+
+// Monotonic seconds from the trusted controller clock.
+using Tick=std::uint64_t;
+
+inline constexpr std::size_t maximum_devices=64;
+inline constexpr Tick maximum_lease_seconds=15;
+
+inline constexpr std::uint64_t maximum_memory=
+    std::uint64_t{1}<<50;
+
+inline constexpr std::uint64_t maximum_threads=65536;
+
+struct Resources final {
+    std::uint64_t memory_bytes=0;
+    std::uint64_t cpu_threads=0;
+
+    bool operator==(const Resources&) const=default;
+};
+
+struct Enrollment final {
+
+    // Stable device and shared capacity-domain identities
+    // are assigned by the trusted enrollment authority.
+    Id device{};
+    Id domain{};
+    Resources domain_limit{};
+};
+
+struct Offer final {
+
+    Resources physical{};
+    Resources available{};
+    Resources consent{};
+
+    bool enabled=false;
+    bool draining=false;
+
+    bool operator==(const Offer&) const=default;
+};
+
+struct Connection final {
+    Id device{};
+    std::uint64_t epoch=0;
+
+    bool operator==(const Connection&) const=default;
+};
+
+enum class Allocation {
+    active,
+    standby
+};
+
+struct Reservation final {
+    Connection owner{};
+    std::uint64_t serial=0;
+    Resources resources{};
+    Allocation allocation=Allocation::active;
+
+    bool operator==(const Reservation&) const=default;
+};
+
+enum class State : std::size_t {
+    registered,
+    offline,
+    stale,
+    paused,
+    draining,
+    ineligible,
+    idle,
+    active,
+    standby
+};
+
+inline constexpr std::size_t state_count=9;
+
+struct DeviceView final {
+    Id device{};
+    Id domain{};
+    State state=State::registered;
+    bool fresh=false;
+    std::uint64_t epoch=0;
+    std::uint64_t heartbeat_sequence=0;
+    Tick lease_until=0;
+    Offer offer{};
+    std::optional<Reservation> reservation;
+    Resources schedulable{};
+};
+
+struct Snapshot final {
+    std::size_t registered=0;
+    std::size_t fresh_connections=0;
+    std::size_t schedulable_domains=0;
+    std::size_t outstanding_reservations=0;
+
+    std::array<std::size_t,state_count> states{};
+
+    Resources reserved{};
+
+    // One representative idle device per free domain.
+    // These are planning totals, not pooled device RAM.
+    Resources schedulable{};
+};
+
+inline bool nonzero(const Id& id) noexcept {
+
+    return std::any_of(
+        id.begin(),id.end(),
+        [](std::byte value) {
+            return value!=std::byte{0};
+        }
+    );
+}
+
+inline bool fits(
+    const Resources& need,
+    const Resources& available
+) noexcept {
+
+    return
+        need.memory_bytes<=available.memory_bytes &&
+        need.cpu_threads<=available.cpu_threads;
+}
+
+inline bool positive(const Resources& value) noexcept {
+
+    return
+        value.memory_bytes>0 &&
+        value.cpu_threads>0;
+}
+
+inline bool bounded(const Resources& value) noexcept {
+
+    return
+        value.memory_bytes<=maximum_memory &&
+        value.cpu_threads<=maximum_threads;
+}
+
+inline Resources minimum(
+    const Resources& a,
+    const Resources& b
+) noexcept {
+
+    return {
+        std::min(a.memory_bytes,b.memory_bytes),
+        std::min(a.cpu_threads,b.cpu_threads)
+    };
+}
+
+inline bool valid_offer(const Offer& offer) noexcept {
+
+    return
+        positive(offer.physical) &&
+        bounded(offer.physical) &&
+        fits(offer.available,offer.physical) &&
+        fits(offer.consent,offer.physical);
+}
+
+class Registry final {
+
+public:
+
+    explicit Registry(
+        std::span<const Enrollment> enrollments,
+        Tick lease_seconds=maximum_lease_seconds
+    ) : lease_seconds_(lease_seconds) {
+
+        if (
+            enrollments.empty() ||
+            enrollments.size()>maximum_devices ||
+            lease_seconds_==0 ||
+            lease_seconds_>maximum_lease_seconds
+        ) {
+            throw std::invalid_argument(
+                "Invalid fleet registry configuration"
+            );
+        }
+
+        for (const auto& enrollment:enrollments) {
+
+            if (
+                !nonzero(enrollment.device) ||
+                !nonzero(enrollment.domain) ||
+                !positive(enrollment.domain_limit) ||
+                !bounded(enrollment.domain_limit)
+            ) {
+                throw std::invalid_argument(
+                    "Invalid device enrollment"
+                );
+            }
+
+            for (std::size_t i=0;i<count_;++i) {
+
+                const auto& existing=records_[i].enrollment;
+
+                if (existing.device==enrollment.device) {
+
+                    throw std::invalid_argument(
+                        "Duplicate device enrollment"
+                    );
+                }
+
+                if (
+                    existing.domain==enrollment.domain &&
+                    existing.domain_limit!=
+                        enrollment.domain_limit
+                ) {
+                    throw std::invalid_argument(
+                        "Inconsistent shared domain limits"
+                    );
+                }
+            }
+
+            records_[count_++].enrollment=enrollment;
+        }
+    }
+
+    Registry(const Registry&)=delete;
+    Registry& operator=(const Registry&)=delete;
+
+    // The device identity must come from an already
+    // authenticated, authorized transport connection.
+    // It must not be copied from an untrusted message.
+    std::optional<Connection> connect(
+        const Id& authenticated_device,
+        const Offer& offer,
+        Tick now
+    ) {
+
+        const std::lock_guard lock(mutex_);
+
+        advance(now);
+
+        auto* record=find(authenticated_device);
+
+        if (
+            !record ||
+            !valid_offer(offer) ||
+            fresh(*record,now) ||
+            record->reservation ||
+            record->epoch==
+                std::numeric_limits<std::uint64_t>::max() ||
+            !can_renew(now)
+        ) {
+            return std::nullopt;
+        }
+
+        ++record->epoch;
+
+        record->connected=true;
+        record->sequence=0;
+        record->offer=offer;
+        record->lease_until=now+lease_seconds_;
+
+        return Connection{
+            record->enrollment.device,
+            record->epoch
+        };
+    }
+
+    bool heartbeat(
+        const Connection& connection,
+        std::uint64_t sequence,
+        const Offer& offer,
+        Tick now
+    ) {
+
+        const std::lock_guard lock(mutex_);
+
+        advance(now);
+
+        auto* record=find(connection.device);
+
+        if (
+            !matches(record,connection) ||
+            !fresh(*record,now) ||
+            !valid_offer(offer) ||
+            record->sequence==
+                std::numeric_limits<std::uint64_t>::max() ||
+            sequence!=record->sequence+1 ||
+            !can_renew(now)
+        ) {
+            return false;
+        }
+
+        record->sequence=sequence;
+        record->offer=offer;
+        record->lease_until=now+lease_seconds_;
+
+        return true;
+    }
+
+    bool disconnect(
+        const Connection& connection,
+        Tick now
+    ) {
+
+        const std::lock_guard lock(mutex_);
+
+        advance(now);
+
+        auto* record=find(connection.device);
+
+        if (
+            !matches(record,connection) ||
+            !record->connected
+        ) {
+            return false;
+        }
+
+        record->connected=false;
+
+        // A disconnected device is not necessarily stopped.
+        // Keep outstanding resource reservations fenced.
+        return true;
+    }
+
+    std::optional<Reservation> reserve(
+        const Connection& connection,
+        const Resources& need,
+        Allocation allocation,
+        Tick now
+    ) {
+
+        const std::lock_guard lock(mutex_);
+
+        advance(now);
+
+        auto* record=find(connection.device);
+
+        if (
+            !matches(record,connection) ||
+            !positive(need) ||
+            (
+                allocation!=Allocation::active &&
+                allocation!=Allocation::standby
+            ) ||
+            !fits(need,schedulable(*record,now)) ||
+            next_serial_==
+                std::numeric_limits<std::uint64_t>::max()
+        ) {
+            return std::nullopt;
+        }
+
+        const Reservation reservation{
+            connection,next_serial_++,need,allocation
+        };
+
+        record->reservation=reservation;
+
+        return reservation;
+    }
+
+    // Only the trusted execution supervisor may call this
+    // after proving the assignment has stopped and released
+    // its allocated resources.
+    bool confirm_stopped(
+        const Reservation& reservation
+    ) {
+
+        const std::lock_guard lock(mutex_);
+
+        auto* record=find(reservation.owner.device);
+
+        if (
+            !record ||
+            !record->reservation ||
+            *record->reservation!=reservation
+        ) {
+            return false;
+        }
+
+        record->reservation.reset();
+
+        return true;
+    }
+
+    std::optional<DeviceView> device(
+        const Id& id,
+        Tick now
+    ) {
+
+        const std::lock_guard lock(mutex_);
+
+        advance(now);
+
+        auto* record=find(id);
+
+        if (!record) return std::nullopt;
+
+        return DeviceView{
+            record->enrollment.device,
+            record->enrollment.domain,
+            state(*record,now),
+            fresh(*record,now),
+            record->epoch,
+            record->sequence,
+            record->lease_until,
+            record->offer,
+            record->reservation,
+            schedulable(*record,now)
+        };
+    }
+
+    Snapshot snapshot(Tick now) {
+
+        const std::lock_guard lock(mutex_);
+
+        advance(now);
+
+        Snapshot result{};
+
+        result.registered=count_;
+
+        for (std::size_t i=0;i<count_;++i) {
+
+            const auto& record=records_[i];
+
+            ++result.states[
+                static_cast<std::size_t>(state(record,now))
+            ];
+
+            if (fresh(record,now)) {
+                ++result.fresh_connections;
+            }
+
+            if (record.reservation) {
+
+                ++result.outstanding_reservations;
+
+                add(
+                    result.reserved,
+                    record.reservation->resources
+                );
+            }
+
+            const auto& domain=record.enrollment.domain;
+
+            bool first=true;
+
+            for (std::size_t j=0;j<i;++j) {
+
+                if (records_[j].enrollment.domain==domain) {
+                    first=false;
+                    break;
+                }
+            }
+
+            if (!first) continue;
+
+            Resources representative{};
+
+            // Select one feasible idle representative.
+            // Never add overlapping reports from one domain.
+            for (std::size_t j=0;j<count_;++j) {
+
+                if (records_[j].enrollment.domain!=domain) {
+                    continue;
+                }
+
+                const auto candidate=schedulable(
+                    records_[j],now
+                );
+
+                if (
+                    candidate.memory_bytes>
+                        representative.memory_bytes ||
+                    (
+                        candidate.memory_bytes==
+                            representative.memory_bytes &&
+                        candidate.cpu_threads>
+                            representative.cpu_threads
+                    )
+                ) {
+                    representative=candidate;
+                }
+            }
+
+            if (positive(representative)) {
+
+                ++result.schedulable_domains;
+
+                add(result.schedulable,representative);
+            }
+        }
+
+        return result;
+    }
+
+private:
+
+    struct Record final {
+        Enrollment enrollment{};
+        Offer offer{};
+        std::uint64_t epoch=0;
+        std::uint64_t sequence=0;
+        Tick lease_until=0;
+        bool connected=false;
+
+        std::optional<Reservation> reservation;
+    };
+
+    static void add(
+        Resources& total,
+        const Resources& value
+    ) noexcept {
+
+        // The maximum device count and per-device bounds
+        // guarantee that these sums fit in uint64_t.
+        total.memory_bytes+=value.memory_bytes;
+        total.cpu_threads+=value.cpu_threads;
+    }
+
+    void advance(Tick now) {
+
+        if (now<last_tick_) {
+            throw std::invalid_argument(
+                "Controller monotonic clock moved backwards"
+            );
+        }
+
+        last_tick_=now;
+    }
+
+    bool can_renew(Tick now) const noexcept {
+
+        return now<=
+            std::numeric_limits<Tick>::max()-lease_seconds_;
+    }
+
+    Record* find(const Id& id) noexcept {
+
+        for (std::size_t i=0;i<count_;++i) {
+
+            if (records_[i].enrollment.device==id) {
+                return &records_[i];
+            }
+        }
+
+        return nullptr;
+    }
+
+    static bool matches(
+        const Record* record,
+        const Connection& connection
+    ) noexcept {
+
+        return
+            record &&
+            connection.epoch!=0 &&
+            record->epoch==connection.epoch;
+    }
+
+    static bool fresh(
+        const Record& record,
+        Tick now
+    ) noexcept {
+
+        return
+            record.connected &&
+            now<record.lease_until;
+    }
+
+    Resources capacity(
+        const Record& record
+    ) const noexcept {
+
+        return minimum(
+            minimum(
+                record.offer.available,
+                record.offer.consent
+            ),
+            record.enrollment.domain_limit
+        );
+    }
+
+    bool domain_busy(const Id& domain) const noexcept {
+
+        for (std::size_t i=0;i<count_;++i) {
+
+            if (
+                records_[i].enrollment.domain==domain &&
+                records_[i].reservation
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    State state(
+        const Record& record,
+        Tick now
+    ) const noexcept {
+
+        if (record.epoch==0) return State::registered;
+
+        if (!record.connected) return State::offline;
+
+        if (!fresh(record,now)) return State::stale;
+
+        if (!record.offer.enabled) return State::paused;
+
+        if (
+            record.offer.draining ||
+            (
+                record.reservation &&
+                !fits(
+                    record.reservation->resources,
+                    record.offer.consent
+                )
+            )
+        ) {
+            return State::draining;
+        }
+
+        if (record.reservation) {
+
+            return
+                record.reservation->allocation==
+                    Allocation::active
+                ? State::active
+                : State::standby;
+        }
+
+        if (!positive(capacity(record))) {
+            return State::ineligible;
+        }
+
+        return State::idle;
+    }
+
+    Resources schedulable(
+        const Record& record,
+        Tick now
+    ) const noexcept {
+
+        if (
+            state(record,now)!=State::idle ||
+            domain_busy(record.enrollment.domain)
+        ) {
+            return {};
+        }
+
+        return capacity(record);
+    }
+
+    const Tick lease_seconds_;
+
+    std::mutex mutex_;
+
+    std::array<Record,maximum_devices> records_{};
+
+    std::size_t count_=0;
+    Tick last_tick_=0;
+
+    std::uint64_t next_serial_=1;
+};
+
+} // namespace brainkoala::distributed::fleet

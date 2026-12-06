@@ -705,3 +705,25 @@ if(BRAINKOALA_ENABLE_TLS AND BUILD_TESTING)
     bk_strict_warnings(bk_concurrent_inference)
 
 endif()
+
+if(BUILD_TESTING)
+
+    add_executable(
+        brainkoala_fleet_tests
+        tests/fleet_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_fleet_tests PRIVATE
+        brainkoala_protocol
+        Threads::Threads
+    )
+
+    bk_strict_warnings(brainkoala_fleet_tests)
+
+    add_test(
+        NAME distributed.fleet
+        COMMAND brainkoala_fleet_tests
+    )
+
+endif()
