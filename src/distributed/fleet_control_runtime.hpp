@@ -1,5 +1,9 @@
 #pragma once
 
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+
 #include "registration_runtime.hpp"
 #include "brainkoala/distributed/fleet_control.hpp"
 
@@ -476,6 +480,57 @@ private:
     std::uint64_t sequence_=0;
 };
 
+
+// Interactive resident traffic uses many small records.
+// Apply this policy only to sockets owned by the private
+// fleet runtime. No host-wide TCP settings are modified.
+inline tr::Socket low_latency_socket(tr::Socket socket) {
+
+    const int enabled=1;
+
+    if (
+        ::setsockopt(
+            socket.get(),
+            IPPROTO_TCP,
+            TCP_NODELAY,
+            &enabled,
+            sizeof(enabled)
+        )!=0
+    ) {
+        throw tr::Error(
+            tr::Failure::io,
+            "Cannot enable fleet TCP_NODELAY"
+        );
+    }
+
+    int observed=0;
+
+    socklen_t length=sizeof(observed);
+
+    if (
+        ::getsockopt(
+            socket.get(),
+            IPPROTO_TCP,
+            TCP_NODELAY,
+            &observed,
+            &length
+        )!=0 ||
+        length!=sizeof(observed) ||
+        observed!=1
+    ) {
+        throw tr::Error(
+            tr::Failure::io,
+            "Cannot verify fleet TCP_NODELAY"
+        );
+    }
+
+    std::cout
+        << "FLEET_TCP_NODELAY: ENABLED"
+        << std::endl;
+
+    return socket;
+}
+
 inline std::unique_ptr<Peer> accept_peer(
     fl::Registry& registry,
     const EnrolledDevice& enrolled,
@@ -487,7 +542,9 @@ inline std::unique_ptr<Peer> accept_peer(
 
     auto channel=std::make_unique<tr::TlsChannel>(
         context,
-        rt::accept_private(listener,deadline),
+        low_latency_socket(
+            rt::accept_private(listener,deadline)
+        ),
         enrolled.dns,
         deadline
     );

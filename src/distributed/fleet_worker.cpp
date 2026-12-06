@@ -73,8 +73,10 @@ int main(int argc,char** argv) {
 
         tr::TlsChannel channel(
             context,
-            rt::connect_private(
-                static_cast<unsigned>(port),deadline
+            fr::low_latency_socket(
+                rt::connect_private(
+                    static_cast<unsigned>(port),deadline
+                )
             ),
             rt::controller_name,
             deadline

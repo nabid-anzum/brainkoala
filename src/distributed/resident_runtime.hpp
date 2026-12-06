@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+
 #include "fleet_control_runtime.hpp"
 #include "brainkoala/distributed/resident_partition.hpp"
 #include "brainkoala/distributed/resident_wire.hpp"
@@ -214,6 +216,9 @@ public:
                 inject_disconnect(command,"before");
 #endif
 
+                const auto local_started=
+                    tr::Clock::now();
+
                 const auto result=[&]() -> core::Tensor {
 
                     if (stage_==0) {
@@ -241,6 +246,20 @@ public:
                     );
                 }();
 
+                const auto local_elapsed=
+                    std::chrono::ceil<
+                        std::chrono::microseconds
+                    >(
+                        tr::Clock::now()-local_started
+                    ).count();
+
+                const std::uint64_t local_us=
+                    local_elapsed>0
+                        ? static_cast<std::uint64_t>(
+                            local_elapsed
+                        )
+                        : std::uint64_t{1};
+
                 reply.result=model_->position(ticket);
 
                 fr::check(
@@ -263,6 +282,16 @@ public:
                 ensure_live(deadline);
 
                 channel.send(*output,deadline);
+
+                std::cout
+                    << "PARTITION_LOCAL epoch=" << epoch_
+                    << " sequence=" << command.sequence
+                    << " stage=" << stage_
+                    << " serial=" << command.serial
+                    << " position=" << command.argument
+                    << " rows=" << command.extra
+                    << " elapsed_us=" << local_us
+                    << std::endl;
 
                 std::cout
                     << "REMOTE_EXEC stage=" << stage_

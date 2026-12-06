@@ -116,3 +116,34 @@ resident pipeline. Separate compute calibration,
 profile lifetime management, measurement scheduling,
 production protocol negotiation, multi-domain placement
 and physical-device acceptance remain pending.
+
+## Interactive fleet socket policy and local timing
+
+Private fleet TCP connections enable TCP_NODELAY on
+both connected endpoints, with socket-option readback.
+This is a per-socket policy, not a host sysctl change.
+
+The motivation is a recurring approximately 40 ms
+application-level loopback measurement. Matched
+before-and-after tests determine whether removing
+Nagle buffering improves the observed behavior.
+
+Resident workers measure local forward wall time
+after the input frame has been received and before
+output construction and transmission.
+
+This duration includes local token copying or tensor
+decoding, neural computation and local scheduling.
+It is not a GPU kernel timing or proof of honest work.
+
+Controller-observed service durations remain separate.
+The private trusted test supervisor can correlate
+local observations with acknowledged remote operations.
+
+Worker-local timing is currently logged locally, not
+exported in a new authenticated reply field. It must
+not be used as authoritative contribution accounting
+or trusted remote calibration on untrusted devices.
+
+Pre-admission calibration, live scheduler integration
+and physical-network acceptance remain future steps.
