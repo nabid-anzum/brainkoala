@@ -1,4 +1,4 @@
-#include "registration_runtime.hpp"
+#include "lifecycle_runtime.hpp"
 
 #include "brainkoala/core/model_loader.hpp"
 
@@ -120,7 +120,27 @@ int main(int argc,char** argv) {
 
         const MemoryBudget budget(budget_bytes);
 
-        {
+        auto check_live=[&] {
+
+            if (registered) {
+
+                require(
+                    Clock::now()<state.expires(),
+                    "Assignment lease expired"
+                );
+
+                (void)lifecycle_runtime::inspect_local(
+                    assignment,argv[4],budget
+                );
+
+                require(
+                    Clock::now()<state.expires(),
+                    "Assignment lease expired"
+                );
+            }
+        };
+
+        try {
             const auto config=
                 read_llama_config("/model/config.json");
 
@@ -184,6 +204,8 @@ int main(int argc,char** argv) {
 
             auto& channel=*launch.channel;
 
+            check_live();
+
             state.mark_ready(Clock::now());
 
             {
@@ -207,10 +229,22 @@ int main(int argc,char** argv) {
 
             for (;;) {
 
+                if (registered) {
+                    lifecycle_runtime::worker_pulse(
+                        channel,state,assignment,
+                        argv[4],budget
+                    );
+                }
+
                 auto input=channel.receive(
                     limits,budget,
                     operation(state.expires())
                 );
+
+                // Consent may have changed after
+                // the heartbeat but before data arrived.
+
+                check_live();
 
                 const auto step=state.begin(
                     *input,Clock::now()
@@ -283,6 +317,11 @@ int main(int argc,char** argv) {
                     limits,budget
                 );
 
+                // No computed result is sent if
+                // local policy was withdrawn during work.
+
+                check_live();
+
                 channel.send(
                     *frame,operation(state.expires())
                 );
@@ -306,6 +345,39 @@ int main(int argc,char** argv) {
                 << " position=" << state.position()
                 << " peak=" << budget.snapshot().peak_bytes
                 << std::endl;
+        }
+
+        catch (...) {
+
+            // The model, cache and frames have already
+            // unwound from the preceding try block.
+
+            if (launch.channel) {
+                launch.channel->close();
+            }
+
+            if (registered) {
+
+                std::cout
+                    << "LIVE_ABORT stage=" << stage
+                    << " position=" << state.position()
+                    << " bytes=" << budget.snapshot().used_bytes
+                    << std::endl;
+
+                if (Clock::now()>=state.expires()) {
+
+                    std::cout
+                        << "LIVE_LEASE_EXPIRED stage="
+                        << stage << std::endl;
+                }
+
+                require(
+                    budget.snapshot().used_bytes==0,
+                    "Failed assignment leaked payload reservations"
+                );
+            }
+
+            throw;
         }
 
         require(

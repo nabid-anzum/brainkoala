@@ -45,9 +45,10 @@ and allowed model before allocating model weights.
 The controller cannot override the policy by sending a
 larger authenticated grant.
 
-Assignments have bounded local leases and are checked by
-the existing WorkerState. This milestone does not add
-lease renewal or live resource-policy updates.
+Assignments have bounded local leases checked by
+WorkerState. STEP 020F adds renewable leases and
+operation-boundary consent checks; see
+[worker lifecycle](worker-lifecycle.md).
 
 Registration is private, static in identity enrollment,
 and limited to a single three-worker request. Selection

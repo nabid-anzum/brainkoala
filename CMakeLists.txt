@@ -607,3 +607,40 @@ if(BUILD_TESTING)
 
     endif()
 endif()
+
+if(BUILD_TESTING)
+
+    add_executable(
+        brainkoala_lifecycle_tests
+        tests/lifecycle_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_lifecycle_tests PRIVATE
+        brainkoala_protocol
+    )
+
+    bk_strict_warnings(brainkoala_lifecycle_tests)
+
+    add_test(
+        NAME distributed.lifecycle
+        COMMAND brainkoala_lifecycle_tests
+    )
+
+    if(BRAINKOALA_ENABLE_TLS)
+
+        add_executable(
+            bk_lifecycle_faults
+            tests/lifecycle_faults.cpp
+        )
+
+        target_link_libraries(
+            bk_lifecycle_faults PRIVATE
+            brainkoala_transport
+            Threads::Threads
+        )
+
+        bk_strict_warnings(bk_lifecycle_faults)
+
+    endif()
+endif()

@@ -257,10 +257,16 @@ inline RegisteredLaunch register_worker(
     // An authenticated controller cannot increase
     // the local policy ceiling.
 
-    const auto fresh=detect(policy);
+    const auto fresh_policy=read_policy(policy_path);
+    const auto fresh=detect(fresh_policy);
 
     const auto consent=reg::authorize(
-        assignment,fresh,policy.model
+        assignment,fresh,fresh_policy.model
+    );
+
+    require(
+        assignment.lease<=std::chrono::seconds(15),
+        "Registered assignment lease exceeds local limit"
     );
 
     std::cout

@@ -1,4 +1,4 @@
-#include "registration_runtime.hpp"
+#include "lifecycle_runtime.hpp"
 
 #include "brainkoala/core/generation.hpp"
 #include "brainkoala/core/tokenizer.hpp"
@@ -84,7 +84,8 @@ public:
 
     explicit Pipeline(Binding binding,bool registered)
         : binding_(binding),
-          lease_(Clock::now()+90s) {
+          lease_(Clock::now()+90s),
+          registered_(registered) {
 
         const TlsContext context(
             Role::controller,
@@ -187,7 +188,9 @@ public:
                     registration::make_assignment(
                         binding_,
                         static_cast<std::uint32_t>(stage),
-                        registration::stage_memory[stage]
+                        registration::stage_memory[stage],
+                        registration::max_context,
+                        lifecycle::maximum_lease_seconds
                     );
 
                 require(
@@ -198,9 +201,12 @@ public:
                     "Controller reservation exceeds offer"
                 );
 
+                worker_leases_[stage]=
+                    Clock::now()+assignment.lease;
+
                 workers_[stage]->write_wire(
                     registration::encode_assignment(assignment),
-                    operation(lease_)
+                    worker_deadline(stage)
                 );
 
                 std::cout
@@ -216,7 +222,7 @@ public:
             for (std::size_t stage=0;stage<3;++stage) {
 
                 auto ready=workers_[stage]->receive(
-                    chat_limits,budget_,operation(lease_),
+                    chat_limits,budget_,worker_deadline(stage),
                     Expected{
                         Kind::acknowledgement,binding_
                     }
@@ -285,6 +291,8 @@ public:
             const auto incoming=
                 1U+batches_*4U+i;
 
+            heartbeat(i,incoming);
+
             require_expected(
                 frame->header(),
                 Expected{
@@ -298,11 +306,11 @@ public:
             logical_bytes_+=frame->wire().size();
 
             workers_[i]->send(
-                *frame,operation(lease_)
+                *frame,worker_deadline(i)
             );
 
             frame=workers_[i]->receive(
-                chat_limits,budget_,operation(lease_),
+                chat_limits,budget_,worker_deadline(i),
                 Expected{
                     i==2
                         ? Kind::logits
@@ -347,6 +355,8 @@ public:
             const auto incoming=
                 1U+batches_*4U+i;
 
+            heartbeat(i,incoming);
+
             auto cancel=Frame::make_control(
                 Kind::cancel,
                 sequence(binding_,incoming),
@@ -354,18 +364,18 @@ public:
             );
 
             workers_[i]->send(
-                *cancel,operation(lease_)
+                *cancel,worker_deadline(i)
             );
 
             auto ack=workers_[i]->receive(
-                chat_limits,budget_,operation(lease_),
+                chat_limits,budget_,worker_deadline(i),
                 Expected{
                     Kind::acknowledgement,
                     sequence(binding_,incoming+1U)
                 }
             );
 
-            workers_[i]->shutdown(operation(lease_));
+            workers_[i]->shutdown(worker_deadline(i));
         }
 
         closed_=true;
@@ -373,8 +383,55 @@ public:
 
 private:
 
+    Deadline worker_deadline(std::size_t stage) const {
+
+        return operation(
+            registered_
+                ? std::min(lease_,worker_leases_[stage])
+                : lease_
+        );
+    }
+
+    void heartbeat(
+        std::size_t stage,
+        std::uint64_t incoming
+    ) {
+        if (!registered_) return;
+
+        const lifecycle::Pulse pulse{
+            sequence(binding_,incoming),
+            static_cast<std::uint32_t>(stage),
+            position_,
+            lifecycle::maximum_lease_seconds
+        };
+
+        const auto reserved=
+            registration::stage_memory[stage];
+
+        const auto renewal=lifecycle_runtime::renew_peer(
+            *workers_[stage],
+            pulse,reserved,
+            worker_leases_[stage],
+            lease_
+        );
+
+        worker_leases_[stage]=renewal.expires;
+
+        std::cout
+            << "HEARTBEAT stage=" << stage
+            << " position=" << position_
+            << " sequence=" << incoming
+            << " consent=" << renewal.offer.consent_memory
+            << " available=" << renewal.offer.available_memory
+            << " used=" << renewal.used
+            << " reserved=" << reserved
+            << std::endl;
+    }
+
     Binding binding_;
     Deadline lease_;
+    bool registered_;
+    std::array<Deadline,3> worker_leases_{};
 
     MemoryBudget budget_{16U*1024U*1024U};
 

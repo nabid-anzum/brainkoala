@@ -152,6 +152,51 @@ public:
         return position_;
     }
 
+    // Renewal is accepted only at the current,
+    // unexecuted operation boundary. It cannot revive
+    // an expired or closed assignment.
+
+    void renew(
+        const Binding& renewal,
+        std::uint32_t position,
+        std::chrono::seconds duration,
+        LeaseTime now
+    ) {
+        active(now);
+
+        require(
+            phase_==Phase::ready,
+            "Renewal requires a ready worker"
+        );
+
+        require(
+            renewal.epoch==assignment_.binding.epoch,
+            "Stale renewal epoch"
+        );
+
+        auto expected=assignment_.binding;
+        expected.sequence=sequence_;
+
+        require(
+            renewal==expected && position==position_,
+            "Unexpected renewal binding or position"
+        );
+
+        require(
+            last_renewal_!=sequence_,
+            "Duplicate lease renewal"
+        );
+
+        require(
+            duration.count()>0 &&
+            duration<=std::chrono::seconds(15),
+            "Invalid renewal duration"
+        );
+
+        expires_=now+duration;
+        last_renewal_=sequence_;
+    }
+
     void mark_ready(LeaseTime now) {
         active(now);
 
@@ -257,6 +302,7 @@ private:
     LeaseTime expires_;
 
     std::uint64_t sequence_;
+    std::uint64_t last_renewal_=0;
     std::uint32_t position_=0;
     std::uint32_t pending_rows_=0;
 
