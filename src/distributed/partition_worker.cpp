@@ -1,4 +1,4 @@
-#include "private_runtime.hpp"
+#include "registration_runtime.hpp"
 
 #include "brainkoala/core/model_loader.hpp"
 
@@ -12,57 +12,110 @@ using namespace brainkoala::protocol;
 using namespace brainkoala::transport;
 using namespace brainkoala::distributed;
 using namespace brainkoala::distributed::runtime;
+using namespace brainkoala::distributed::registration_runtime;
 
 int main(int argc,char** argv) {
 
     try {
 
+        const bool registered=
+            argc==5 &&
+            std::string_view(argv[1])=="REGISTER";
+
         require(
+            registered ||
             argc==9 ||
-            (argc==10 && std::string_view(argv[9])=="CHAT"),
-            "Expected stage, port, request, session, model, epoch, memory MiB, consent"
+            (argc==10 &&
+             std::string_view(argv[9])=="CHAT"),
+            "Invalid private worker launch"
         );
 
         signal_policy();
 
-        const Limits limits=
-            argc==10
-                ? runtime::chat_limits
-                : runtime::limits;
-
-        const auto stage_value=number(argv[1]);
-        const auto port_value=number(argv[2]);
-        const auto memory_mib=number(argv[7]);
-
-        require(
-            stage_value<3 &&
-            port_value>0 && port_value<=65535 &&
-            memory_mib>0 && memory_mib<=512,
-            "Invalid private worker configuration"
-        );
-
-        const auto stage=static_cast<std::uint32_t>(stage_value);
-
-        const auto budget_bytes=
-            static_cast<std::size_t>(memory_mib)*1024U*1024U;
-
-        const auto binding=identity(
-            argv[3],argv[4],argv[5],argv[6]
-        );
-
-        const Assignment assignment{
-            stage,3,stage*10U,10,30,
-            limits,binding,budget_bytes,1,
-            std::chrono::seconds(90)
+        struct Launch final {
+            Assignment assignment;
+            Consent consent;
+            unsigned port;
+            std::unique_ptr<TlsChannel> channel;
         };
 
-        const Consent consent{
-            std::string_view(argv[8])=="YES",
-            budget_bytes,limits.context_limit,1
-        };
+        auto launch=[&]() -> Launch {
+
+            if (registered) {
+
+                const auto index=number(argv[2]);
+                const auto p=number(argv[3]);
+
+                require(
+                    index<3 && p>0 && p<=65535,
+                    "Invalid registration endpoint"
+                );
+
+                auto result=register_worker(
+                    static_cast<std::size_t>(index),
+                    static_cast<unsigned>(p),
+                    argv[4]
+                );
+
+                return {
+                    result.assignment,
+                    result.consent,
+                    static_cast<unsigned>(p),
+                    std::move(result.channel)
+                };
+            }
+
+            const Limits selected=
+                argc==10
+                    ? runtime::chat_limits
+                    : runtime::limits;
+
+            const auto stage_value=number(argv[1]);
+            const auto p=number(argv[2]);
+            const auto memory_mib=number(argv[7]);
+
+            require(
+                stage_value<3 &&
+                p>0 && p<=65535 &&
+                memory_mib>0 && memory_mib<=512,
+                "Invalid private worker configuration"
+            );
+
+            const auto stage=
+                static_cast<std::uint32_t>(stage_value);
+
+            const auto bytes=
+                static_cast<std::size_t>(memory_mib)
+                *1024U*1024U;
+
+            const Assignment assignment{
+                stage,3,stage*10U,10,30,
+                selected,
+                identity(
+                    argv[3],argv[4],argv[5],argv[6]
+                ),
+                bytes,1,std::chrono::seconds(90)
+            };
+
+            return {
+                assignment,
+                Consent{
+                    std::string_view(argv[8])=="YES",
+                    bytes,selected.context_limit,1
+                },
+                static_cast<unsigned>(p),
+                nullptr
+            };
+        }();
+
+        const auto& assignment=launch.assignment;
+        const auto& binding=assignment.binding;
+        const auto& limits=assignment.limits;
+        const auto stage=assignment.index;
+        const auto budget_bytes=assignment.memory_bytes;
 
         WorkerState state(
-            assignment,consent,Clock::now()
+            assignment,launch.consent,Clock::now()
         );
 
         const MemoryBudget budget(budget_bytes);
@@ -104,27 +157,32 @@ int main(int argc,char** argv) {
                 limits.context_limit
             );
 
-            const std::string filename=
-                "worker-"+std::to_string(stage);
+            if (!launch.channel) {
 
-            const TlsContext context(
-                Role::worker,
-                {
-                    "ca.pem",
-                    filename+".pem",
-                    filename+".key"
-                }
-            );
+                const std::string filename=
+                    "worker-"+std::to_string(stage);
 
-            TlsChannel channel(
-                context,
-                connect_private(
-                    static_cast<unsigned>(port_value),
+                const TlsContext context(
+                    Role::worker,
+                    {
+                        "ca.pem",
+                        filename+".pem",
+                        filename+".key"
+                    }
+                );
+
+                launch.channel=std::make_unique<TlsChannel>(
+                    context,
+                    connect_private(
+                        launch.port,
+                        operation(state.expires())
+                    ),
+                    controller_name,
                     operation(state.expires())
-                ),
-                controller_name,
-                operation(state.expires())
-            );
+                );
+            }
+
+            auto& channel=*launch.channel;
 
             state.mark_ready(Clock::now());
 

@@ -146,6 +146,15 @@ public:
         std::stop_token stop = {}
     );
 
+    // Exact bounded control-record read.
+    // The caller defines and validates the control schema.
+    // Unconsumed plaintext remains buffered.
+    void read_wire_exact(
+        std::span<protocol::Byte> destination,
+        Deadline deadline,
+        std::stop_token stop = {}
+    );
+
     // Bounded TLS close_notify exchange.
     void shutdown(
         Deadline deadline,

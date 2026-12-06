@@ -1,4 +1,4 @@
-#include "private_runtime.hpp"
+#include "registration_runtime.hpp"
 
 #include "brainkoala/core/generation.hpp"
 #include "brainkoala/core/tokenizer.hpp"
@@ -82,7 +82,7 @@ std::vector<ChatMessage> read_messages() {
 class Pipeline final {
 public:
 
-    explicit Pipeline(Binding binding)
+    explicit Pipeline(Binding binding,bool registered)
         : binding_(binding),
           lease_(Clock::now()+90s) {
 
@@ -108,6 +108,8 @@ public:
             << port(listeners[2])
             << std::endl;
 
+        std::array<registration::Offer,3> offers{};
+
         for (std::size_t i=0;i<workers_.size();++i) {
 
             workers_[i]=std::make_unique<TlsChannel>(
@@ -119,6 +121,28 @@ public:
                 worker_names[i],
                 operation(lease_)
             );
+
+            if (registered) {
+
+                offers[i]=registration::decode_offer(
+                    registration_runtime::read_record(
+                        *workers_[i],operation(lease_)
+                    )
+                );
+
+                std::cout
+                    << "CAPABILITY identity=" << i
+                    << " physical=" << offers[i].physical_memory
+                    << " available=" << offers[i].available_memory
+                    << " consent=" << offers[i].consent_memory
+                    << " eligible="
+                    << registration::eligible_memory(offers[i])
+                    << " cpu_affinity=" << offers[i].logical_cpus
+                    << " consent_threads=" << offers[i].consent_threads
+                    << " context=" << offers[i].consent_context
+                    << std::endl;
+
+            } else {
 
             auto ready=workers_[i]->receive(
                 chat_limits,budget_,operation(lease_),
@@ -136,6 +160,79 @@ public:
                 << "REGISTERED stage=" << i
                 << " identity=" << worker_names[i]
                 << std::endl;
+
+            }
+        }
+
+        if (registered) {
+
+            const auto plan=registration::choose_plan(offers);
+
+            require(
+                plan.has_value(),
+                "No eligible three-worker placement"
+            );
+
+            auto connections=std::move(workers_);
+
+            for (std::size_t stage=0;stage<3;++stage) {
+
+                const auto selected=(*plan)[stage];
+
+                workers_[stage]=std::move(
+                    connections[selected]
+                );
+
+                const auto assignment=
+                    registration::make_assignment(
+                        binding_,
+                        static_cast<std::uint32_t>(stage),
+                        registration::stage_memory[stage]
+                    );
+
+                require(
+                    assignment.memory_bytes<=
+                        registration::eligible_memory(
+                            offers[selected]
+                        ),
+                    "Controller reservation exceeds offer"
+                );
+
+                workers_[stage]->write_wire(
+                    registration::encode_assignment(assignment),
+                    operation(lease_)
+                );
+
+                std::cout
+                    << "ASSIGNED stage=" << stage
+                    << " identity=" << selected
+                    << " memory=" << assignment.memory_bytes
+                    << std::endl;
+            }
+
+            // All workers receive their grants before
+            // waiting for partition-load acknowledgements.
+
+            for (std::size_t stage=0;stage<3;++stage) {
+
+                auto ready=workers_[stage]->receive(
+                    chat_limits,budget_,operation(lease_),
+                    Expected{
+                        Kind::acknowledgement,binding_
+                    }
+                );
+
+                require(
+                    ready->header().payload_bytes==0,
+                    "Invalid registered worker acknowledgement"
+                );
+
+                std::cout
+                    << "REGISTERED stage=" << stage
+                    << " identity="
+                    << worker_names[(*plan)[stage]]
+                    << std::endl;
+            }
         }
     }
 
@@ -500,7 +597,9 @@ int main(int argc,char** argv) {
     try {
 
         require(
-            argc==6,
+            argc==6 ||
+            (argc==7 &&
+             std::string_view(argv[6])=="REGISTER"),
             "Expected request, session, model, epoch, max output"
         );
 
@@ -544,7 +643,7 @@ int main(int argc,char** argv) {
             "Prompt context limit exceeded"
         );
 
-        Pipeline pipeline(binding);
+        Pipeline pipeline(binding,argc==7);
 
         const auto result=generate(
             pipeline,prompt,

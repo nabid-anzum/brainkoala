@@ -571,3 +571,39 @@ if(BRAINKOALA_ENABLE_TLS)
     bk_strict_warnings(bk_chat_controller)
 
 endif()
+
+if(BUILD_TESTING)
+
+    add_executable(
+        brainkoala_registration_tests
+        tests/registration_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_registration_tests PRIVATE
+        brainkoala_protocol
+    )
+
+    bk_strict_warnings(brainkoala_registration_tests)
+
+    add_test(
+        NAME distributed.registration
+        COMMAND brainkoala_registration_tests
+    )
+
+    if(BRAINKOALA_ENABLE_TLS)
+
+        add_executable(
+            bk_registration_negative
+            tests/registration_negative.cpp
+        )
+
+        target_link_libraries(
+            bk_registration_negative PRIVATE
+            brainkoala_transport
+        )
+
+        bk_strict_warnings(bk_registration_negative)
+
+    endif()
+endif()

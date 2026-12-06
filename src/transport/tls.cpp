@@ -827,6 +827,57 @@ TlsChannel::receive(
     }
 }
 
+void TlsChannel::read_wire_exact(
+    std::span<protocol::Byte> destination,
+    Deadline deadline,
+    std::stop_token stop
+) {
+    if (!impl_) {
+        throw Error(Failure::closed,"TLS channel closed");
+    }
+
+    try {
+        begin_operation(deadline,stop);
+
+        if (destination.empty() || destination.size()>4096) {
+            throw std::invalid_argument(
+                "Invalid control record read size"
+            );
+        }
+
+        std::size_t written=0;
+
+        while (written<destination.size()) {
+
+            check_time(deadline,stop);
+
+            if (impl_->offset==impl_->available) {
+                impl_->refill(deadline,stop);
+            }
+
+            const auto count=std::min(
+                destination.size()-written,
+                impl_->available-impl_->offset
+            );
+
+            std::copy_n(
+                impl_->input.data()+impl_->offset,
+                count,
+                destination.data()+written
+            );
+
+            impl_->offset+=count;
+            written+=count;
+        }
+
+        check_time(deadline,stop);
+
+    } catch (...) {
+        close();
+        throw;
+    }
+}
+
 void TlsChannel::shutdown(
     Deadline deadline,
     std::stop_token stop
