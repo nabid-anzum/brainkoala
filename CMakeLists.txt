@@ -1045,3 +1045,29 @@ if(BUILD_TESTING)
     )
 
 endif()
+
+if(BUILD_TESTING)
+
+    add_executable(
+        brainkoala_execution_journal_tests
+        tests/execution_journal_tests.cpp
+    )
+
+    target_link_libraries(
+        brainkoala_execution_journal_tests PRIVATE
+        brainkoala_core
+        brainkoala_protocol
+    )
+
+    bk_strict_warnings(brainkoala_execution_journal_tests)
+
+    foreach(case codec commit fencing isolation boundaries replay capacity)
+
+        add_test(
+            NAME distributed.execution-journal.${case}
+            COMMAND brainkoala_execution_journal_tests ${case}
+        )
+
+    endforeach()
+
+endif()
