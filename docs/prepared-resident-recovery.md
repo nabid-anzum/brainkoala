@@ -47,3 +47,32 @@ Physical-device isolation, geographic latency, heterogeneous
 backend numerical tolerance, signed model distribution,
 remote process cleanup trust, durable token commitments,
 credit settlement and production scheduling remain pending.
+
+## In-flight operation recovery
+
+The private controller retains every pending stage input
+until the complete pipeline has succeeded.
+
+A recoverable transport failure permits promotion of an
+already loaded compatible spare after trusted termination
+confirmation. All active session histories are replayed
+on that replacement. Only the unfinished stage is retried.
+Completed upstream stages retain their advanced caches.
+
+If a complete output was received but its acknowledgement
+was lost, the replacement output must have exactly the
+same SHA-256 payload digest before proceeding.
+
+Fault injection is compiled into a separate private
+test-only worker executable. The normal resident worker
+does not contain these failure hooks.
+
+The private acceptance targets failures after validated
+input receipt and after output transmission, before the
+worker sends its acknowledgement.
+
+This is serialized, single-replacement recovery with
+volatile journals. Production remote cleanup proof,
+controller crash recovery, durable exactly-once records,
+streaming output and credit settlement remain separate
+requirements.

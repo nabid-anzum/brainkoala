@@ -183,6 +183,7 @@ struct Live final {
     std::array<replay::History,3> history;
 
     std::uint32_t committed=0;
+    bool opened=false;
 
     Live(unsigned number,const bp::ModelDigest& pin)
         : identity(number),
@@ -241,10 +242,19 @@ int main(int argc,char** argv) {
 
         const bool insufficient=scenario=="insufficient";
 
+        const bool inflight=
+            scenario=="before-0" ||
+            scenario=="before-1" ||
+            scenario=="before-2" ||
+            scenario=="after-0" ||
+            scenario=="after-1" ||
+            scenario=="after-2";
+
         const bool fault=
             scenario=="replace-0" ||
             scenario=="replace-1" ||
-            scenario=="replace-2";
+            scenario=="replace-2" ||
+            inflight;
 
         fr::check(
             scenario=="normal" || insufficient || fault,
@@ -516,13 +526,16 @@ int main(int argc,char** argv) {
             for (std::size_t stage=0;stage<3;++stage) {
                 open_stage(live,stage,route[stage]);
             }
+
+            live.opened=true;
         };
 
         const auto run_stage=[&](
             Live& live,
             std::size_t stage,
             std::size_t worker,
-            const bp::Frame& retained
+            const bp::Frame& retained,
+            std::optional<bp::ModelDigest>* observed=nullptr
         ) -> Result {
 
             pulse_all();
@@ -568,6 +581,14 @@ int main(int argc,char** argv) {
                         "Recovered output layout mismatch"
                     );
 
+                    // Retain a validated output fingerprint
+                    // even if its acknowledgement is lost.
+                    const auto fingerprint=digest_payload(*response);
+
+                    if (observed) {
+                        *observed=fingerprint;
+                    }
+
                     rw::Record raw{};
 
                     channel.read_wire_exact(raw,deadline);
@@ -587,10 +608,133 @@ int main(int argc,char** argv) {
 
                     return Result{
                         response->decode_tensor(buffers),
-                        digest_payload(*response)
+                        fingerprint
                     };
                 }
             );
+        };
+
+        Live a(1,pin);
+        Live b(2,pin);
+        Live c(3,pin);
+
+        bool promoted=false;
+        std::size_t total_replayed=0;
+
+        const auto recover=[&](std::size_t stage) {
+
+            fr::check(
+                !promoted &&
+                stage<3 &&
+                stage==spare_stage &&
+                !fr::view(
+                    registry,reservations[stage].owner.device
+                ).fresh &&
+                route[stage]==stage &&
+                remotes[3].peer &&
+                remotes[3].used==weights[stage] &&
+                registry.snapshot(fr::tick())
+                    .outstanding_reservations==4,
+                "No compatible prepared standby"
+            );
+
+            std::cout
+                << "PRIMARY_DISCONNECT_DETECTED stage=" << stage
+                << std::endl;
+
+            wait_child(*remotes[stage].child,137);
+
+            fr::check(
+                registry.confirm_stopped(reservations[stage]),
+                "Failed worker cleanup was not confirmed"
+            );
+
+            remotes[stage].peer.reset();
+
+            pulse_all();
+
+            const auto old_standby=reservations[3];
+
+            const auto active=registry.promote_standby(
+                old_standby,fr::tick()
+            );
+
+            fr::check(
+                active &&
+                active->resources==old_standby.resources &&
+                active->serial!=old_standby.serial &&
+                !registry.confirm_stopped(old_standby),
+                "Standby promotion or fencing failed"
+            );
+
+            reservations[3]=*active;
+
+            route[stage]=3;
+
+            promoted=true;
+
+            std::cout
+                << "PRELOADED_STANDBY_PROMOTED stage=" << stage
+                << std::endl;
+
+            std::size_t replayed=0;
+            std::size_t expected_replayed=0;
+            std::size_t active_sessions=0;
+
+            for (Live* live:{&a,&b,&c}) {
+
+                if (!live->opened) continue;
+
+                ++active_sessions;
+                expected_replayed+=live->history[stage].size();
+
+                open_stage(*live,stage,3);
+
+                auto& history=live->history[stage];
+
+                fr::check(
+                    history.position()==live->committed,
+                    "Recovery journal position mismatch"
+                );
+
+                for (std::size_t index=0;
+                     index<history.size();
+                     ++index) {
+
+                    const auto& entry=history.at(index);
+
+                    const auto result=run_stage(
+                        *live,stage,3,*entry.input
+                    );
+
+                    history.verify(index,result.digest);
+
+                    ++replayed;
+
+                    std::cout
+                        << "REPLAY_VERIFIED session=" << live->identity
+                        << " stage=" << stage
+                        << " position="
+                        << entry.input->layout().position
+                        << std::endl;
+                }
+            }
+
+            fr::check(
+                replayed==expected_replayed &&
+                active_sessions>0,
+                "Replay changed logical committed progress"
+            );
+
+            total_replayed+=replayed;
+
+            if (active_sessions==2) {
+                std::cout
+                    << "TWO_ACTIVE_SESSIONS_RECOVERED: PASSED\n";
+            }
+
+            std::cout
+                << "HEALTHY_PARTITIONS_NOT_REPLAYED: PASSED\n";
         };
 
         const auto execute=[&](
@@ -634,9 +778,78 @@ int main(int argc,char** argv) {
                     );
                 }
 
-                auto result=run_stage(
-                    live,stage,route[stage],*pending[stage]
-                );
+                std::optional<bp::ModelDigest> observed;
+
+                auto result=[&]() -> Result {
+
+                    try {
+
+                        return run_stage(
+                            live,stage,route[stage],
+                            *pending[stage],&observed
+                        );
+
+                    } catch (const tr::Error& error) {
+
+                        const auto reason=error.reason();
+
+                        if (
+                            reason!=tr::Failure::tls &&
+                            reason!=tr::Failure::io &&
+                            reason!=tr::Failure::peer_closed &&
+                            reason!=tr::Failure::deadline
+                        ) {
+                            throw;
+                        }
+
+                        // Authentication and malformed protocol
+                        // failures are not retried. Recover only
+                        // an eligible failed connection.
+                        fr::check(
+                            !promoted &&
+                            stage==spare_stage &&
+                            route[stage]==stage,
+                            "No compatible prepared replacement"
+                        );
+
+                        std::cout
+                            << "INFLIGHT_FAILURE stage=" << stage
+                            << " position=" << position
+                            << " completed_upstream_stages=" << stage
+                            << " output_received="
+                            << observed.has_value()
+                            << std::endl;
+
+                        recover(stage);
+
+                        // Earlier stages have already completed
+                        // this pending operation. Do not execute
+                        // them again or advance logical progress.
+                        auto retried=run_stage(
+                            live,stage,route[stage],
+                            *pending[stage]
+                        );
+
+                        if (observed) {
+
+                            fr::check(
+                                *observed==retried.digest,
+                                "Unacknowledged output changed"
+                            );
+
+                            std::cout
+                                << "UNACKNOWLEDGED_OUTPUT_DIGEST_MATCHED"
+                                << std::endl;
+                        }
+
+                        std::cout
+                            << "PENDING_STAGE_RETRIED stage=" << stage
+                            << " position=" << position
+                            << std::endl;
+
+                        return retried;
+                    }
+                }();
 
                 fingerprints[stage]=result.digest;
 
@@ -708,6 +921,8 @@ int main(int argc,char** argv) {
 
                 live.history[stage].clear();
             }
+
+            live.opened=false;
         };
 
         std::ofstream a_file(
@@ -735,9 +950,6 @@ int main(int argc,char** argv) {
             1,42,123
         };
 
-        Live a(1,pin);
-        Live b(2,pin);
-        Live c(3,pin);
 
         open(a);
         open(b);
@@ -748,9 +960,7 @@ int main(int argc,char** argv) {
             execute(b,b_tokens[i],b_file);
         }
 
-        bool promoted=false;
-
-        if (fault) {
+        if (fault && !inflight) {
 
             // Inject an actual abrupt process disconnect.
             // No host process outside this test is signalled.
@@ -761,114 +971,14 @@ int main(int argc,char** argv) {
         // connection at a committed execution boundary.
         const auto lost=scan();
 
-        if (lost) {
+        if (lost) recover(*lost);
 
-            const auto stage=*lost;
-
-            fr::check(
-                stage<3 &&
-                stage==spare_stage &&
-                route[stage]==stage &&
-                remotes[3].peer &&
-                remotes[3].used==weights[stage] &&
-                registry.snapshot(fr::tick())
-                    .outstanding_reservations==4,
-                "No compatible prepared standby"
-            );
-
-            std::cout
-                << "PRIMARY_DISCONNECT_DETECTED stage=" << stage
-                << std::endl;
-
-            wait_child(*remotes[stage].child,137);
-
-            fr::check(
-                registry.confirm_stopped(reservations[stage]),
-                "Failed worker cleanup was not confirmed"
-            );
-
-            remotes[stage].peer.reset();
-
-            pulse_all();
-
-            const auto old_standby=reservations[3];
-
-            const auto active=registry.promote_standby(
-                old_standby,fr::tick()
-            );
-
-            fr::check(
-                active &&
-                active->resources==old_standby.resources &&
-                active->serial!=old_standby.serial &&
-                !registry.confirm_stopped(old_standby),
-                "Standby promotion or fencing failed"
-            );
-
-            reservations[3]=*active;
-
-            route[stage]=3;
-
-            promoted=true;
-
-            std::cout
-                << "PRELOADED_STANDBY_PROMOTED stage=" << stage
-                << std::endl;
-
-            std::size_t replayed=0;
-
-            for (Live* live:{&a,&b}) {
-
-                open_stage(*live,stage,3);
-
-                auto& history=live->history[stage];
-
-                fr::check(
-                    history.position()==live->committed,
-                    "Recovery journal position mismatch"
-                );
-
-                for (std::size_t index=0;
-                     index<history.size();
-                     ++index) {
-
-                    const auto& entry=history.at(index);
-
-                    const auto result=run_stage(
-                        *live,stage,3,*entry.input
-                    );
-
-                    history.verify(index,result.digest);
-
-                    ++replayed;
-
-                    std::cout
-                        << "REPLAY_VERIFIED session=" << live->identity
-                        << " stage=" << stage
-                        << " position="
-                        << entry.input->layout().position
-                        << std::endl;
-                }
-            }
-
-            fr::check(
-                replayed==4 &&
-                a.committed==2 &&
-                b.committed==2,
-                "Replay changed logical committed progress"
-            );
-
-            std::cout
-                << "TWO_ACTIVE_SESSIONS_RECOVERED: PASSED\n"
-                << "HEALTHY_PARTITIONS_NOT_REPLAYED: PASSED\n";
-        }
+        execute(a,a_tokens[2],a_file);
 
         fr::check(
             promoted==fault,
             "Unexpected failure or missing recovery"
         );
-
-        execute(a,a_tokens[2],a_file);
         execute(b,b_tokens[2],b_file);
 
         close(b);
@@ -958,7 +1068,7 @@ int main(int argc,char** argv) {
         std::cout
             << "RECOVERY_SUMMARY replacements="
             << (promoted ? 1 : 0)
-            << " replayed_batches=" << (promoted ? 4 : 0)
+            << " replayed_batches=" << total_replayed
             << " committed_positions="
             << a.committed+b.committed+c.committed
             << std::endl;

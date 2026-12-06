@@ -5,6 +5,11 @@
 #include "brainkoala/distributed/resident_wire.hpp"
 #include "brainkoala/distributed/lifecycle.hpp"
 
+#ifdef BRAINKOALA_RESIDENT_TEST_FAULTS
+#include <cstdlib>
+#include <csignal>
+#endif
+
 namespace brainkoala::distributed::resident_runtime {
 
 namespace fr=fleet_runtime;
@@ -205,6 +210,10 @@ public:
                     "Remote execution frame layout mismatch"
                 );
 
+#ifdef BRAINKOALA_RESIDENT_TEST_FAULTS
+                inject_disconnect(command,"before");
+#endif
+
                 const auto result=[&]() -> core::Tensor {
 
                     if (stage_==0) {
@@ -262,6 +271,10 @@ public:
                     << " rows=" << command.extra
                     << std::endl;
 
+#ifdef BRAINKOALA_RESIDENT_TEST_FAULTS
+                inject_disconnect(command,"after");
+#endif
+
                 break;
             }
 
@@ -316,6 +329,50 @@ public:
     }
 
 private:
+
+#ifdef BRAINKOALA_RESIDENT_TEST_FAULTS
+    // Compiled exclusively into the private fault-test worker.
+    // Cannot be triggered in the ordinary resident worker.
+    void inject_disconnect(
+        const rw::Command& command,
+        std::string_view phase
+    ) const {
+
+        const auto* setting=std::getenv(
+            "BK_TEST_RESIDENT_FAILURE"
+        );
+
+        if (!setting) return;
+
+        if (
+            command.request[0]!=std::byte{1} ||
+            command.session[0]!=std::byte{101} ||
+            command.argument!=2 ||
+            command.extra!=1 ||
+            device_[0]!=static_cast<std::byte>(stage_+1)
+        ) {
+            return;
+        }
+
+        const auto expected=
+            std::string(phase)+"-"+std::to_string(stage_);
+
+        if (expected!=setting) return;
+
+        std::cout
+            << "TEST_INFLIGHT_DISCONNECT phase=" << phase
+            << " stage=" << stage_
+            << " position=" << command.argument
+            << std::endl;
+
+        // Terminate only this isolated test worker.
+        (void)std::raise(SIGKILL);
+
+        throw std::runtime_error(
+            "Test worker termination did not occur"
+        );
+    }
+#endif
 
     void require_model() const {
 

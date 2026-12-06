@@ -912,3 +912,27 @@ if(BRAINKOALA_ENABLE_TLS AND BUILD_TESTING)
     bk_strict_warnings(bk_resident_recovery_tests)
 
 endif()
+
+if(BRAINKOALA_ENABLE_TLS AND BUILD_TESTING)
+
+    add_executable(
+        bk_resident_inflight_fault_worker
+        src/distributed/fleet_worker.cpp
+    )
+
+    target_compile_definitions(
+        bk_resident_inflight_fault_worker PRIVATE
+        BRAINKOALA_RESIDENT_WORKER=1
+        BRAINKOALA_RESIDENT_TEST_FAULTS=1
+    )
+
+    target_link_libraries(
+        bk_resident_inflight_fault_worker PRIVATE
+        brainkoala_transport
+        brainkoala_core
+        Threads::Threads
+    )
+
+    bk_strict_warnings(bk_resident_inflight_fault_worker)
+
+endif()
